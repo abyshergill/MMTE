@@ -483,10 +483,10 @@ impl Editor {
             if self.find.open {
                 egui::Panel::top("ed_find").show(ui, |ui| self.find_bar(ui));
             }
-            egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::BG0)).show(ui, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::bg0())).show(ui, |ui| {
                 if self.docs.is_empty() {
                     ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("No document open - File > New or Open").color(theme::MUTE));
+                        ui.label(RichText::new("No document open - File > New or Open").color(theme::mute()));
                     });
                 } else {
                     self.editor_area(ui);
@@ -788,10 +788,10 @@ impl Editor {
             ui.toggle_value(&mut self.find.regex, ".*").on_hover_text("Regular expression");
             let matches = self.docs.get(self.active).and_then(|d| el::build_pattern(&self.find.query, self.find.case, self.find.regex).ok().flatten().map(|re| el::find_all(&d.text, &re).len()));
             if let Some(n) = matches {
-                ui.label(RichText::new(format!("{n} match(es)")).color(theme::DIM));
+                ui.label(RichText::new(format!("{n} match(es)")).color(theme::dim()));
             }
             if !self.find.status.is_empty() {
-                ui.label(RichText::new(&self.find.status).color(theme::WARN));
+                ui.label(RichText::new(&self.find.status).color(theme::warn()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("\u{00D7}").clicked() {
@@ -832,23 +832,23 @@ impl Editor {
         ui.horizontal(|ui| {
             if let Some(d) = self.docs.get(self.active) {
                 let (l, c) = el::line_col(&d.text, d.cursor.0);
-                ui.label(RichText::new(format!("Ln {l}, Col {c}")).color(theme::DIM));
+                ui.label(RichText::new(format!("Ln {l}, Col {c}")).color(theme::dim()));
                 ui.separator();
-                ui.label(RichText::new(el::language_label(&d.lang)).color(theme::DIM));
+                ui.label(RichText::new(el::language_label(&d.lang)).color(theme::dim()));
                 ui.separator();
-                ui.label(RichText::new(if d.eol == "\r\n" { "CRLF" } else { "LF" }).color(theme::DIM));
+                ui.label(RichText::new(if d.eol == "\r\n" { "CRLF" } else { "LF" }).color(theme::dim()));
                 ui.separator();
-                ui.label(RichText::new(format!("{}{}", d.encoding.to_uppercase(), if d.bom { " BOM" } else { "" })).color(theme::DIM));
+                ui.label(RichText::new(format!("{}{}", d.encoding.to_uppercase(), if d.bom { " BOM" } else { "" })).color(theme::dim()));
                 ui.separator();
-                ui.label(RichText::new(format!("{} chars", d.text.chars().count())).color(theme::DIM));
+                ui.label(RichText::new(format!("{} chars", d.text.chars().count())).color(theme::dim()));
                 if d.remote.is_some() {
                     ui.separator();
-                    ui.label(RichText::new("remote").color(theme::INFO));
+                    ui.label(RichText::new("remote").color(theme::info()));
                 }
             }
             if !self.status.is_empty() {
                 ui.separator();
-                ui.label(RichText::new(&self.status).color(theme::MUTE));
+                ui.label(RichText::new(&self.status).color(theme::mute()));
             }
         });
     }
@@ -880,7 +880,7 @@ impl Editor {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if !wrap {
-                    ui.add(egui::Label::new(RichText::new(gutter).font(font.clone()).color(theme::MUTE)).wrap_mode(egui::TextWrapMode::Extend));
+                    ui.add(egui::Label::new(RichText::new(gutter).font(font.clone()).color(theme::mute())).wrap_mode(egui::TextWrapMode::Extend));
                 }
                 let spans2 = spans.clone();
                 let font2 = font.clone();
@@ -1011,7 +1011,7 @@ impl Editor {
 fn build_job(job: &mut LayoutJob, text: &str, spans: &[(usize, usize, Class)], font: &FontId) {
     let color = |c: Class| -> (Color32, bool) {
         match c {
-            Class::Plain => (theme::TEXT, false),
+            Class::Plain => (theme::text(), false),
             Class::Comment => (Color32::from_rgb(0x7f, 0x8c, 0x98), true),
             Class::Str => (Color32::from_rgb(0x98, 0xc3, 0x79), false),
             Class::Number => (Color32::from_rgb(0xd1, 0x9a, 0x66), false),

@@ -30,6 +30,9 @@ pub struct App {
     pub extras: super::windows::Extras,
     hook_daemon: Option<plugins::HookDaemon>,
     pub shot: Option<(PathBuf, u32)>,
+    pub appearance_dlg: Option<AppearanceDlg>,
+    /// A paste the app asked for (Ctrl+Shift+V, menu); any other paste event is a plain Ctrl+V.
+    expect_paste: bool,
     icon: Option<egui::TextureHandle>,
 }
 
@@ -53,14 +56,14 @@ impl App {
 
     /// Build the app from explicit parts (tests use temporary settings and no plugin folders).
     pub fn with_parts(ctx: &egui::Context, settings: Settings, ssh_profiles: ProfileStore, telnet_profiles: ProfileStore, plugin_dirs: Vec<PathBuf>) -> Self {
-        theme::apply(ctx);
+        apply_appearance(ctx, &settings);
         if std::env::var("MMTE_SCREENSHOT").is_ok() {
             ctx.set_embed_viewports(true);
         }
         crate::session::set_repaint_context(ctx.clone());
         let (hub, ui_rx) = Hub::new();
         hub.highlight.store(settings.get_bool("syntax_highlighting", true), std::sync::atomic::Ordering::SeqCst);
-        hub.intercept_editors.store(settings.get_bool("intercept_editors", true), std::sync::atomic::Ordering::SeqCst);
+        hub.intercept_editors.store(settings.get_bool("intercept_editors", false), std::sync::atomic::Ordering::SeqCst);
         let first = hub.new_session(None);
         if std::env::var("MMTE_DEMO").is_ok() {
             first.local("root@lab:~# ls -l /etc | head -3\r\n\x1b[1;34mdrwxr-xr-x\x1b[0m 3 root root 4096 Nov 12 10:01 \x1b[32mapt\x1b[0m\r\nping 10.0.0.1: 64 bytes, time=0.8 ms, status ok\r\nError: connection refused to https://example.com/x\r\nroot@lab:~# ");
@@ -80,6 +83,8 @@ impl App {
             inline_rename: None,
             extras: super::windows::Extras::new(hub),
             hook_daemon: None,
+            appearance_dlg: None,
+            expect_paste: false,
             icon,
             shot: std::env::var("MMTE_SCREENSHOT").ok().map(|p| (PathBuf::from(p), 0)),
         };
@@ -97,8 +102,15 @@ impl App {
                 }
             }
         }
+        // screenshots only: show the light theme without changing the saved settings
+        if std::env::var("MMTE_DEMO_LIGHT").is_ok() {
+            if let Some(ctx) = crate::session::repaint_context() {
+                theme::apply(&ctx, true);
+            }
+        }
         if let Ok(w) = std::env::var("MMTE_DEMO_WINDOW") {
             match w.as_str() {
+                "raw" => self.dialogs.open_raw(Default::default()),
                 "ssh" => self.dialogs.open_ssh(&self.ssh_profiles, None),
                 "telnet" => self.dialogs.open_telnet(&self.telnet_profiles, None),
                 "serial" => self.dialogs.open_serial(),
@@ -322,7 +334,7 @@ impl App {
         };
         *s.typed.lock() = Default::default();
 
-        if !secret && !command.is_empty() && self.settings.get_bool("intercept_editors", true) && s.conn_kind() == "SSH" {
+        if !secret && !command.is_empty() && self.settings.get_bool("intercept_editors", false) && s.conn_kind() == "SSH" {
             if let Some((sudo, files)) = macrorec::parse_editor_command(&command) {
                 if let Some(r) = s.recorder.lock().as_mut() {
                     r.record_note(&format!("opened in the built-in editor: {command}"));
@@ -417,8 +429,16 @@ impl App {
                     }
                 }
                 Event::Paste(t) => {
-                    s.term.lock().scroll = 0;
-                    self.paste(s, &t)
+                    let requested = std::mem::take(&mut self.expect_paste);
+                    if !mac && !requested && s.is_connected() {
+                        // Windows / Linux: Ctrl+V belongs to the remote program (nano: next page);
+                        // paste with Ctrl+Shift+V or the right-click menu
+                        Self::track_control_key(s, "\x16");
+                        s.send("\x16");
+                    } else {
+                        s.term.lock().scroll = 0;
+                        self.paste(s, &t)
+                    }
                 }
                 Event::Copy => {
                     if !self.copy_selection(ctx, s) && !mac {
@@ -427,9 +447,12 @@ impl App {
                     }
                 }
                 Event::Cut => {
-                    if !self.copy_selection(ctx, s) && !mac {
+                    if !mac && s.is_connected() {
+                        // Ctrl+X goes to the remote program (nano: exit), even with a selection
                         Self::track_control_key(s, "\x18");
                         s.send("\x18");
+                    } else {
+                        self.copy_selection(ctx, s);
                     }
                 }
                 Event::Key { key, pressed: true, modifiers: m, .. } => self.on_key(ctx, s, key, m),
@@ -476,6 +499,7 @@ impl App {
                     return;
                 }
                 Some('v') => {
+                    self.expect_paste = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     return;
                 }
@@ -486,14 +510,16 @@ impl App {
                 _ => {}
             }
         }
-        // Ctrl + ]  : Telnet escape
-        if m.ctrl && !m.shift && key == Key::CloseBracket {
+        // Ctrl+] (or Ctrl+5): leaves a direct Telnet tab. Anywhere else it is sent on, so a telnet
+        // client started inside SSH gets its own escape prompt (there, type quit at telnet>).
+        if m.ctrl && !m.shift && !m.alt && (key == Key::CloseBracket || key == Key::Num5) {
             if s.conn_kind() == "Telnet" {
                 s.disconnect();
-                s.local("\r\n[Telnet session disconnected via Ctrl + ] escape sequence]\r\n");
+                s.local("\r\nTelnet disconnected (Ctrl+]).\r\n");
                 return;
             }
             if connected {
+                s.typed.lock().dirty = true;
                 s.send("\x1d");
             }
             return;
@@ -592,7 +618,13 @@ impl App {
         for a in actions {
             match a {
                 Action::Connect(spec) => self.connect_current(spec),
-                Action::SaveSshProfile { name, host, user, port } => self.ssh_profiles.upsert(&name, json!({"host": host, "username": user, "port": port})),
+                // never the password: only where and how to connect
+                Action::SaveSshProfile { name, host, user, port, identity, gss, term } => self.ssh_profiles.upsert(&name, json!({"host": host, "username": user, "port": port, "identity": identity, "gss": gss, "term": term})),
+                Action::SaveRawProfile { name, host, port } => {
+                    let mut profiles = self.settings.get("raw_profiles").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                    profiles.insert(name, json!({"host": host, "port": port}));
+                    self.settings.set("raw_profiles", serde_json::Value::Object(profiles));
+                }
                 Action::SaveTelnetProfile { name, host, port } => self.telnet_profiles.upsert(&name, json!({"host": host, "port": port})),
                 Action::Rename(name) => {
                     if let (Some(s), false) = (self.current(), name.is_empty()) {
@@ -666,6 +698,11 @@ impl App {
                     self.dialogs.open_serial();
                     ui.close();
                 }
+                if ui.button("Raw TCP...").clicked() {
+                    let profiles = self.settings.get("raw_profiles").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                    self.dialogs.open_raw(profiles);
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("Disconnect").clicked() {
                     self.disconnect_current();
@@ -694,6 +731,50 @@ impl App {
                 ui.separator();
                 if ui.button("Multi-Script Suite...").clicked() {
                     self.extras.daw.open = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                ui.menu_button("Appearance", |ui| {
+                    if ui.button("Terminal typeface...").clicked() {
+                        let families = super::fonts::monospace_families();
+                        let selected = self.settings.get_str("terminal_family").unwrap_or_default();
+                        self.appearance_dlg = Some(AppearanceDlg::Typeface { families, selected });
+                        ui.close();
+                    }
+                    if ui.button("Terminal font size...").clicked() {
+                        self.appearance_dlg = Some(AppearanceDlg::Size(self.settings.get_f64("terminal_points", 14.0) as u32));
+                        ui.close();
+                    }
+                    for (label, key) in [("Terminal foreground...", "foreground"), ("Terminal background...", "background")] {
+                        if ui.button(label).clicked() {
+                            let current = if key == "foreground" { theme::term_fg() } else { theme::term_bg() };
+                            self.appearance_dlg = Some(AppearanceDlg::Color { key, color: current });
+                            ui.close();
+                        }
+                    }
+                    ui.menu_button("Cursor shape", |ui| {
+                        let current = self.settings.get_str("cursor_shape").unwrap_or_else(|| "block".into());
+                        for (label, value) in [("Block", "block"), ("Line", "line")] {
+                            if ui.selectable_label(current == value, label).clicked() {
+                                self.preference("cursor_shape", json!(value));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                let mut hl = self.settings.get_bool("syntax_highlighting", true);
+                if ui.checkbox(&mut hl, "Terminal Syntax Highlighting").changed() {
+                    self.settings.set("syntax_highlighting", json!(hl));
+                    self.hub.set_highlight(hl);
+                }
+                let mut ic = self.settings.get_bool("intercept_editors", false);
+                if ui.checkbox(&mut ic, "Open vi / vim / nano in Built-in Editor").changed() {
+                    self.settings.set("intercept_editors", json!(ic));
+                    self.hub.intercept_editors.store(ic, std::sync::atomic::Ordering::SeqCst);
+                }
+                if ui.add(egui::Button::new("Show/Hide Sidebar").shortcut_text("Ctrl+B")).clicked() {
+                    self.sidebar = !self.sidebar;
                     ui.close();
                 }
             });
@@ -741,7 +822,7 @@ impl App {
                         }
                     }
                     ui.separator();
-                    ui.label(egui::RichText::new(if crate::script::find_python().is_some() { "Python 3 found: both formats replay." } else { "Python 3 not found: use Tera Term." }).size(12.0).color(theme::MUTE));
+                    ui.label(egui::RichText::new(if crate::script::find_python().is_some() { "Python 3 found: both formats replay." } else { "Python 3 not found: use Tera Term." }).size(12.0).color(theme::mute()));
                 });
                 ui.separator();
                 if ui.button("Clear Terminal").clicked() {
@@ -749,16 +830,6 @@ impl App {
                         s.clear_screen();
                     }
                     ui.close();
-                }
-                let mut hl = self.settings.get_bool("syntax_highlighting", true);
-                if ui.checkbox(&mut hl, "Terminal Syntax Highlighting").changed() {
-                    self.settings.set("syntax_highlighting", json!(hl));
-                    self.hub.set_highlight(hl);
-                }
-                let mut ic = self.settings.get_bool("intercept_editors", true);
-                if ui.checkbox(&mut ic, "Open vi / vim / nano in Built-in Editor").changed() {
-                    self.settings.set("intercept_editors", json!(ic));
-                    self.hub.intercept_editors.store(ic, std::sync::atomic::Ordering::SeqCst);
                 }
                 ui.separator();
                 if ui.add_enabled(!log_on, egui::Button::new("Start Logging...")).clicked() {
@@ -775,11 +846,6 @@ impl App {
                     if let Some(s) = &cur {
                         s.disable_logging();
                     }
-                    ui.close();
-                }
-                ui.separator();
-                if ui.add(egui::Button::new("Show/Hide Sidebar").shortcut_text("Ctrl+B")).clicked() {
-                    self.sidebar = !self.sidebar;
                     ui.close();
                 }
             });
@@ -850,7 +916,7 @@ impl App {
             if let Some(tex) = &self.icon {
                 ui.add(egui::Image::new((tex.id(), egui::vec2(24.0, 24.0))));
             }
-            ui.label(RichText::new("TERMINALS").strong().size(14.0).color(theme::TEXT));
+            ui.label(RichText::new("TERMINALS").strong().size(14.0).color(theme::text()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(egui::Button::new("\u{00AB}").frame(false)).on_hover_text("Hide sidebar (Ctrl+B)").clicked() {
                     self.sidebar = false;
@@ -873,7 +939,7 @@ impl App {
             }
         }
         ui.add_space(10.0);
-        ui.label(RichText::new("OPEN SESSIONS").size(11.5).color(theme::MUTE).strong());
+        ui.label(RichText::new("OPEN SESSIONS").size(11.5).color(theme::mute()).strong());
         let active = self.hub.active.load(std::sync::atomic::Ordering::SeqCst);
         let mut select: Option<Arc<Session>> = None;
         let mut close: Option<Arc<Session>> = None;
@@ -883,16 +949,16 @@ impl App {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
                 let p = ui.painter();
                 if selected {
-                    p.rect(rect, 8.0, theme::SELECT, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+                    p.rect(rect, 8.0, theme::select(), egui::Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
                 } else if resp.hovered() {
-                    p.rect_filled(rect, 8.0, theme::BG3);
+                    p.rect_filled(rect, 8.0, theme::bg3());
                 }
                 let connected = s.is_connected();
-                let dot = if connected { theme::OK } else { theme::MUTE };
+                let dot = if connected { theme::ok() } else { theme::mute() };
                 p.circle_filled(rect.left_center() + egui::vec2(14.0, 0.0), 4.0, dot);
                 let title = format!("{}{}", if s.recorder.lock().is_some() { "\u{25CF} " } else { "" }, s.name());
-                p.text(rect.left_top() + egui::vec2(28.0, 8.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(14.0), theme::TEXT);
-                p.text(rect.left_top() + egui::vec2(28.0, 27.0), egui::Align2::LEFT_TOP, s.label(), egui::FontId::proportional(11.5), theme::MUTE);
+                p.text(rect.left_top() + egui::vec2(28.0, 8.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(14.0), theme::text());
+                p.text(rect.left_top() + egui::vec2(28.0, 27.0), egui::Align2::LEFT_TOP, s.label(), egui::FontId::proportional(11.5), theme::mute());
                 let x_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(20.0, 20.0));
                 let x_hover = ui.rect_contains_pointer(x_rect);
                 close_x(ui, x_rect, x_hover);
@@ -949,13 +1015,13 @@ impl App {
                     }
                 }
                 let title = format!("{}{}", if s.recorder.lock().is_some() { "\u{25CF} " } else { "" }, s.name());
-                let galley = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(13.5), theme::TEXT);
+                let galley = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(13.5), theme::text());
                 let size = egui::vec2(galley.size().x + 46.0, 28.0);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                 let p = ui.painter();
-                let fill = if selected { theme::TERM_BG } else if resp.hovered() { theme::BG3 } else { theme::BG2 };
-                p.rect(rect, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, fill, egui::Stroke::new(1.0, if selected { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
-                p.galley(rect.left_center() + egui::vec2(12.0, -galley.size().y / 2.0), galley, if selected { theme::TEXT } else { theme::DIM });
+                let fill = if selected { theme::term_bg() } else if resp.hovered() { theme::bg3() } else { theme::bg2() };
+                p.rect(rect, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, fill, egui::Stroke::new(1.0, if selected { theme::accent() } else { theme::line() }), egui::StrokeKind::Inside);
+                p.galley(rect.left_center() + egui::vec2(12.0, -galley.size().y / 2.0), galley, if selected { theme::text() } else { theme::dim() });
                 let x_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(15.0, 0.0), egui::vec2(18.0, 18.0));
                 let hover_x = ui.rect_contains_pointer(x_rect);
                 close_x(ui, x_rect, hover_x);
@@ -996,12 +1062,61 @@ impl App {
     }
 }
 
+/// Theme, terminal font and cursor from the settings (start-up and every change).
+pub fn apply_appearance(ctx: &egui::Context, settings: &Settings) {
+    let light = settings.get_bool("light_mode", false);
+    let family = settings.get_str("terminal_family").unwrap_or_default();
+    let custom = super::fonts::install(ctx, Some(&family));
+    theme::set_terminal_style(
+        settings.get_f64("terminal_points", 14.0) as u32,
+        custom,
+        settings.get_str("cursor_shape").as_deref() == Some("line"),
+        settings.get_str("foreground").and_then(|c| theme::parse_hex(&c)),
+        settings.get_str("background").and_then(|c| theme::parse_hex(&c)),
+    );
+    theme::apply(ctx, light);
+}
+
+/// The appearance windows opened from View > Appearance.
+pub enum AppearanceDlg {
+    Typeface { families: Vec<String>, selected: String },
+    Size(u32),
+    Color { key: &'static str, color: Color32 },
+}
+
+/// Small sun / moon button: shows the theme you switch *to* (moon in light mode, sun in dark).
+fn theme_toggle(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
+    let light = theme::is_light();
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 4.0, theme::bg3());
+    }
+    let c = rect.center();
+    let s = 16.0;
+    if light {
+        // crescent: a disc with an offset disc of the background colour cut out
+        let fill = if resp.hovered() { theme::bg3() } else { theme::bg0() };
+        p.circle_filled(c, 0.41 * s, Color32::from_rgb(0x38, 0x48, 0x78));
+        p.circle_filled(c + egui::vec2(0.24 * s, -0.25 * s), 0.39 * s, fill);
+    } else {
+        let stroke = egui::Stroke::new(0.085 * s, Color32::from_rgb(0xff, 0xd4, 0x82));
+        p.circle_stroke(c, 0.20 * s, stroke);
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let dir = egui::vec2(a.sin(), -a.cos());
+            p.line_segment([c + dir * 0.33 * s, c + dir * 0.44 * s], stroke);
+        }
+    }
+    resp.on_hover_text(if light { "Switch to dark mode" } else { "Switch to light mode" })
+}
+
 fn close_x(ui: &egui::Ui, rect: egui::Rect, hover: bool) {
-    let c = if hover { theme::ERR } else { theme::MUTE };
+    let c = if hover { theme::err() } else { theme::mute() };
     let r = rect.shrink(6.0);
     let st = egui::Stroke::new(1.6, c);
     if hover {
-        ui.painter().rect_filled(rect, 5.0, theme::ERR_BG);
+        ui.painter().rect_filled(rect, 5.0, theme::err_bg());
     }
     ui.painter().line_segment([r.left_top(), r.right_bottom()], st);
     ui.painter().line_segment([r.right_top(), r.left_bottom()], st);
@@ -1045,8 +1160,11 @@ impl eframe::App for App {
             }
         }
         // global shortcuts
+        // On Windows / Linux Ctrl+letter belongs to a connected terminal (nano Ctrl+B, tmux ...);
+        // there the sidebar shortcut only works while the current terminal is not connected.
+        let terminal_owns_ctrl = !cfg!(target_os = "macos") && self.current().map(|s| s.is_connected()).unwrap_or(false);
         let toggle_sidebar = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::B);
-        if ctx.input_mut(|i| i.consume_shortcut(&toggle_sidebar)) {
+        if !terminal_owns_ctrl && ctx.input_mut(|i| i.consume_shortcut(&toggle_sidebar)) {
             self.sidebar = !self.sidebar;
         }
 
@@ -1055,11 +1173,11 @@ impl eframe::App for App {
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(self.hub.status.lock().clone()).color(theme::DIM).size(12.5));
+                ui.label(RichText::new(self.hub.status.lock().clone()).color(theme::dim()).size(12.5));
             });
         });
         if self.sidebar {
-            egui::Panel::left("sidebar").exact_size(245.0).resizable(false).frame(egui::Frame::default().fill(theme::BG1).inner_margin(egui::Margin::symmetric(14, 10))).show(ui, |ui| {
+            egui::Panel::left("sidebar").exact_size(245.0).resizable(false).frame(egui::Frame::default().fill(theme::bg1()).inner_margin(egui::Margin::symmetric(14, 10))).show(ui, |ui| {
                 self.sidebar_ui(ui);
             });
         }
@@ -1067,7 +1185,7 @@ impl eframe::App for App {
         self.extras.right_panel(ui, &self.hub);
 
         let cur = self.current();
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::TERM_BG).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::bg0()).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if !self.sidebar && ui.add_sized([28.0, 28.0], egui::Button::new("\u{00BB}")).on_hover_text("Show the sidebar (Ctrl+B)").clicked() {
                     self.sidebar = true;
@@ -1075,10 +1193,14 @@ impl eframe::App for App {
                 let header = cur.as_ref().map(|s| Self::status_text(s)).unwrap_or_else(|| "No terminal".into());
                 ui.label(RichText::new(header).strong().size(14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme_toggle(ui).clicked() {
+                        let light = !self.settings.get_bool("light_mode", false);
+                        self.preference("light_mode", json!(light));
+                    }
                     if let Some(s) = &cur {
                         if s.script_running() {
                             let paused = s.script.is_paused();
-                            ui.label(RichText::new(format!("{} {}", if paused { "\u{23F8} Paused:" } else { "\u{25B6} Running:" }, s.script.name.lock())).color(theme::WARN).strong());
+                            ui.label(RichText::new(format!("{} {}", if paused { "\u{23F8} Paused:" } else { "\u{25B6} Running:" }, s.script.name.lock())).color(theme::warn()).strong());
                         }
                         if let Some(r) = s.recorder.lock().as_ref() {
                             let secs = r.elapsed() as u64;
@@ -1117,6 +1239,7 @@ impl eframe::App for App {
                         ui.close();
                     }
                     if ui.button("Paste").clicked() {
+                        self.expect_paste = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                         ui.close();
                     }
@@ -1137,6 +1260,7 @@ impl eframe::App for App {
         });
 
         // dialogs and extra windows
+        self.appearance_window(&ctx);
         let actions = self.dialogs.show(&ctx, &self.ssh_profiles, &self.telnet_profiles, &self.plugins, &self.plugin_dirs);
         self.apply_actions(actions);
         self.extras_windows(&ctx);
@@ -1144,6 +1268,99 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Save one appearance setting and apply it at once.
+    pub fn preference(&mut self, key: &str, value: serde_json::Value) {
+        self.settings.set(key, value);
+        if let Some(ctx) = crate::session::repaint_context() {
+            apply_appearance(&ctx, &self.settings);
+        }
+    }
+
+    fn clear_preference(&mut self, key: &str) {
+        self.settings.remove(key);
+        if let Some(ctx) = crate::session::repaint_context() {
+            apply_appearance(&ctx, &self.settings);
+        }
+    }
+
+    fn appearance_window(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.appearance_dlg.as_mut() else { return };
+        let mut done = false;
+        let mut set: Option<(&'static str, serde_json::Value)> = None;
+        let mut clear: Option<&'static str> = None;
+        match dlg {
+            AppearanceDlg::Typeface { families, selected } => {
+                super::dialogs::dialog_window("Terminal typeface").show(ctx, |ui| {
+                    ui.label("Fixed-width font:");
+                    if families.is_empty() {
+                        ui.label(RichText::new("No fixed-width fonts were found; the built-in font is used.").color(theme::mute()));
+                    }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for f in families.iter() {
+                            if ui.selectable_label(selected == f, f).clicked() {
+                                *selected = f.clone();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::accent_button("OK")).clicked() {
+                            set = Some(("terminal_family", json!(selected.clone())));
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            }
+            AppearanceDlg::Size(points) => {
+                super::dialogs::dialog_window("Terminal font size").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Font size (points):");
+                        ui.add(egui::DragValue::new(points).range(6..=48));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::accent_button("OK")).clicked() {
+                            set = Some(("terminal_points", json!(*points)));
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            }
+            AppearanceDlg::Color { key, color } => {
+                let key: &'static str = key;
+                super::dialogs::dialog_window(if key == "foreground" { "Terminal foreground" } else { "Terminal background" }).show(ctx, |ui| {
+                    egui::color_picker::color_picker_color32(ui, color, egui::color_picker::Alpha::Opaque);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::accent_button("OK")).clicked() {
+                            set = Some((key, json!(theme::to_hex(*color))));
+                            done = true;
+                        }
+                        if ui.button("Use theme default").on_hover_text("Follow the light / dark theme again").clicked() {
+                            clear = Some(key);
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            }
+        }
+        if let Some((k, v)) = set {
+            self.preference(k, v);
+        }
+        if let Some(k) = clear {
+            self.clear_preference(k);
+        }
+        if done {
+            self.appearance_dlg = None;
+        }
+    }
+
     /// Developer aid: `MMTE_SCREENSHOT=out.png` saves the window after a moment and quits.
     fn screenshot_hook(&mut self, ctx: &egui::Context) {
         let Some((path, frame)) = self.shot.as_mut() else { return };
@@ -1163,7 +1380,7 @@ impl App {
     }
 
     fn dialog_open(&self) -> bool {
-        !matches!(self.dialogs.current, Dlg::None) || !self.dialogs.alerts.is_empty() || !self.dialogs.inputs.is_empty() || !self.dialogs.gates.is_empty() || !self.dialogs.confirms.is_empty() || self.extras.any_modal_open()
+        self.appearance_dlg.is_some() || !matches!(self.dialogs.current, Dlg::None) || !self.dialogs.alerts.is_empty() || !self.dialogs.inputs.is_empty() || !self.dialogs.gates.is_empty() || !self.dialogs.confirms.is_empty() || self.extras.any_modal_open()
     }
 }
 
@@ -1377,6 +1594,76 @@ mod tests {
         assert_eq!(sent, "\x1b[200~echo ok; evil\x1b[201~", "{sent:?}");
     }
 
+    /// A raw TCP "device" that records every byte it receives.
+    fn raw_device() -> (u16, std::sync::Arc<parking_lot::Mutex<Vec<u8>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let got2 = got.clone();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let _ = s.write_all(b"raw> ");
+            let mut buf = [0u8; 256];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got2.lock().extend_from_slice(&buf[..n]);
+            }
+        });
+        (port, got)
+    }
+
+    #[test]
+    fn control_letters_reach_the_remote_editor() {
+        let (mut app, ctx) = test_app();
+        let (port, got) = raw_device();
+        let s = app.current().unwrap();
+        s.connect(ConnSpec::Raw { host: "127.0.0.1".into(), port }).unwrap();
+        assert!(s.wait_for("raw> ", 5.0, true).unwrap());
+        // Windows / Linux turn Ctrl+V / Ctrl+X into paste / cut: nano needs ^V and ^X instead
+        if !cfg!(target_os = "macos") {
+            if let Some(t) = app.tuis.get_mut(&s.id) {
+                t.sel = Some(((0, 0), (0, 3)));
+            }
+            feed(&mut app, &ctx, vec![Event::Paste("clipboard".into()), Event::Cut]);
+        }
+        // Ctrl+5 is Ctrl+] for keyboards without a reachable bracket; outside Telnet it is sent on
+        feed(&mut app, &ctx, vec![key(Key::Num5, egui::Modifiers::CTRL), key(Key::OpenBracket, egui::Modifiers::CTRL)]);
+        // a paste the app asked for (Ctrl+Shift+V / menu) is still a paste
+        app.expect_paste = true;
+        feed(&mut app, &ctx, vec![Event::Paste("hello".into())]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let expected: Vec<u8> = if cfg!(target_os = "macos") { b"\x1d\x1bhello".to_vec() } else { b"\x16\x18\x1d\x1bhello".to_vec() };
+        assert_eq!(got.lock().as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn appearance_preferences_apply_and_persist() {
+        let (mut app, _ctx) = test_app();
+        assert!(!theme::is_light());
+        let dark_bg = theme::term_bg();
+        app.preference("light_mode", json!(true));
+        assert!(theme::is_light() && theme::pale_paper());
+        assert_ne!(theme::term_bg(), dark_bg);
+        app.preference("cursor_shape", json!("line"));
+        assert!(theme::cursor_is_line());
+        app.preference("background", json!("#223344"));
+        assert_eq!(theme::to_hex(theme::term_bg()), "#223344");
+        app.clear_preference("background");
+        assert_eq!(theme::to_hex(theme::term_bg()), "#ffffff");
+        app.preference("terminal_points", json!(18));
+        assert_eq!(theme::terminal_font().size, 18.0);
+        // saved: a new start reads the same choices
+        let again = Settings::load_from(app.settings.path().to_path_buf());
+        assert!(again.get_bool("light_mode", false));
+        assert_eq!(again.get_str("cursor_shape").as_deref(), Some("line"));
+        assert!(again.get("background").is_none());
+        app.preference("light_mode", json!(false));
+        app.preference("cursor_shape", json!("block"));
+        app.preference("terminal_points", json!(14));
+    }
+
     #[test]
     fn disconnected_terminal_echoes_locally() {
         let (mut app, ctx) = test_app();
@@ -1393,7 +1680,7 @@ mod tests {
         let s = connect(&mut app, port);
         feed(&mut app, &ctx, vec![key(Key::CloseBracket, egui::Modifiers::CTRL)]);
         assert!(!s.is_connected());
-        assert!(s.buf.lock().contains("Ctrl + ] escape"));
+        assert!(s.buf.lock().contains("Telnet disconnected (Ctrl+])"));
     }
 
     #[test]
@@ -1402,8 +1689,16 @@ mod tests {
         std::fs::write(srv.root.join("conf.txt"), "hello\n").unwrap();
         let (mut app, ctx) = test_app();
         let s = app.current().unwrap();
-        s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false }).unwrap();
+        s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
         assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
+        // off by default: vim runs in the terminal like any other command
+        assert!(!app.settings.get_bool("intercept_editors", true));
+        feed(&mut app, &ctx, vec![Event::Text("vim /conf.txt".into()), key(Key::Enter, Default::default())]);
+        assert!(s.wait_for("sh: vim /conf.txt: not found", 10.0, true).unwrap());
+        assert!(app.extras.editor.docs.is_empty());
+        // with View > Open vi / vim / nano in Built-in Editor turned on
+        app.settings.set("intercept_editors", json!(true));
+        s.clear_wait_buffer();
         app.start_macro(&s);
         feed(&mut app, &ctx, vec![Event::Text("vim /conf.txt".into()), key(Key::Enter, Default::default())]);
         for _ in 0..100 {

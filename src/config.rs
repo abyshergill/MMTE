@@ -72,7 +72,12 @@ impl Settings {
     pub fn load_from(path: PathBuf) -> Self {
         let mut data = Map::new();
         data.insert("syntax_highlighting".into(), json!(true));
-        data.insert("intercept_editors".into(), json!(true));
+        // vi / vim / nano run in the terminal unless the user turns the built-in editor on
+        data.insert("intercept_editors".into(), json!(false));
+        data.insert("light_mode".into(), json!(false));
+        data.insert("cursor_shape".into(), json!("block"));
+        data.insert("terminal_family".into(), json!("Consolas"));
+        data.insert("terminal_points".into(), json!(14));
         data.insert("editor_word_wrap".into(), json!(false));
         data.insert("editor_font_size".into(), json!(12));
         if let Ok(text) = fs::read_to_string(&path) {
@@ -100,6 +105,17 @@ impl Settings {
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.data.get(key)
     }
+    #[allow(dead_code)]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        if self.data.remove(key).is_some() {
+            let _ = write_private(&self.path, serde_json::to_string_pretty(&Value::Object(self.data.clone())).unwrap_or_default().as_bytes());
+        }
+    }
+
     pub fn set(&mut self, key: &str, value: Value) {
         self.data.insert(key.to_string(), value);
         let _ = write_private(&self.path, serde_json::to_string_pretty(&Value::Object(self.data.clone())).unwrap_or_default().as_bytes());

@@ -39,11 +39,26 @@ pub fn start_server(port: u16, tag: &str) -> Option<TestServer> {
 
 /// Start a server without touching the recorded host keys.
 pub fn start_server_keep(port: u16, tag: &str) -> Option<TestServer> {
+    start_server_with(port, tag, None)
+}
+
+/// Start a server that also accepts the given OpenSSH public key for user `tester`.
+pub fn start_server_with_key(port: u16, tag: &str, public_key: &std::path::Path) -> Option<TestServer> {
+    crate::hostkeys::forget("127.0.0.1", port);
+    start_server_with(port, tag, Some(public_key))
+}
+
+fn start_server_with(port: u16, tag: &str, public_key: Option<&std::path::Path>) -> Option<TestServer> {
     let py = python().or_else(|| { eprintln!("E2E SKIPPED: no python+paramiko"); None })?;
     let root = std::env::temp_dir().join(format!("mmte_ssh_{}_{}_{}", tag, std::process::id(), port));
     std::fs::create_dir_all(&root).unwrap();
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests_support/ssh_server.py");
-    let mut child = Command::new(py).args([script, &port.to_string(), &root.to_string_lossy()]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut cmd = Command::new(py);
+    cmd.args([script, &port.to_string(), &root.to_string_lossy()]);
+    if let Some(k) = public_key {
+        cmd.arg(k);
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     eprintln!("E2E server up on {port}");
     let mut line = String::new();
     BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
@@ -58,14 +73,14 @@ pub fn free_port() -> u16 {
 }
 
 fn hop(port: u16) -> HopSpec {
-    HopSpec { host: "127.0.0.1".into(), port, username: "tester".into(), password: "secret".into() }
+    HopSpec { host: "127.0.0.1".into(), port, username: "tester".into(), password: "secret".into(), identity: String::new() }
 }
 
 #[test]
 fn ssh_shell_session_works() {
     let Some(srv) = start_server(free_port(), "shell") else { return };
     let s = Session::new(1, "ssh", true);
-    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false }).unwrap();
+    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
     assert!(s.is_connected());
     assert_eq!(s.conn_kind(), "SSH");
     assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap(), "no prompt: {}", s.buf.lock());
@@ -101,7 +116,7 @@ fn ssh_shell_session_works() {
 fn ssh_wrong_password_fails_cleanly() {
     let Some(srv) = start_server(free_port(), "auth") else { return };
     let s = Session::new(1, "ssh", true);
-    let err = s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "nope".into(), port: srv.port, look_for_keys: false }).unwrap_err();
+    let err = s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "nope".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap_err();
     assert!(err.contains("authentication failed"), "{err}");
     assert!(!s.is_connected());
     assert!(s.buf.lock().contains("[Connection failed"));
@@ -240,9 +255,10 @@ fn ai_editor_commands_open_the_builtin_editor() {
     let Some(srv) = start_server(free_port(), "aiedit") else { return };
     let (hub, rx) = crate::session::Hub::new();
     let s = hub.new_session(None);
-    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false }).unwrap();
+    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
     assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
     s.clear_wait_buffer();
+    hub.intercept_editors.store(true, std::sync::atomic::Ordering::SeqCst);
     let out = crate::ai::chat::send_commands(&hub, &[s.clone()], &["sudo vim -R /etc/hosts".to_string(), "echo after".to_string()], 0.4, &Arc::new(AtomicBool::new(false)));
     // the editor command went to the editor, the next one to the shell
     match rx.try_recv() {
@@ -268,7 +284,7 @@ fn host_key_is_verified_before_authentication() {
     use crate::hostkeys::TEST_ANSWER;
     let port = free_port();
     let Some(first) = start_server(port, "hk1") else { return };
-    let spec = || ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port, look_for_keys: false };
+    let spec = || ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false };
 
     // unknown host, user says no: refused, and nothing is recorded
     TEST_ANSWER.with(|c| c.set(Some(false)));
@@ -316,7 +332,7 @@ fn host_key_is_verified_before_authentication() {
 fn password_is_forgotten_after_disconnect() {
     let Some(srv) = start_server(free_port(), "pwclr") else { return };
     let s = Session::new(1, "pw", true);
-    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false }).unwrap();
+    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
     assert!(matches!(s.spec.lock().as_ref(), Some(ConnSpec::Ssh { password, .. }) if password == "secret"));
     assert!(!format!("{:?}", s.spec.lock()).contains("secret"));
     s.disconnect();
@@ -363,4 +379,120 @@ fn sftp_never_follows_symbolic_links_when_deleting_or_copying() {
     assert!(c.read_file_limited("/big.bin", 1000).unwrap_err().contains("larger than"));
     let _ = std::fs::remove_dir_all(dest);
     let _ = std::fs::remove_dir_all(up);
+}
+
+fn keypair(tag: &str) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("mmte_key_{}_{}", tag, std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let key = dir.join("id_ed25519");
+    let _ = std::fs::remove_file(&key);
+    let _ = std::fs::remove_file(key.with_extension("pub"));
+    let ok = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success();
+    ok.then_some(key)
+}
+
+fn ssh_spec(port: u16, password: &str, identity: &str, term: &str) -> ConnSpec {
+    ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: password.into(), port, look_for_keys: false, identity: identity.into(), term: term.into(), gss: false }
+}
+
+#[test]
+fn ssh_key_file_and_terminal_type() {
+    let Some(key) = keypair("auth") else { return };
+    let Some(srv) = start_server_with_key(free_port(), "keyauth", &key.with_extension("pub")) else { return };
+    // the key file from the profile logs in without any password
+    let s = Session::new(1, "k", true);
+    s.connect(ssh_spec(srv.port, "", &key.to_string_lossy(), "vt100")).unwrap();
+    assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
+    s.clear_wait_buffer();
+    s.send("echo $TERM\r");
+    // the terminal type chosen in the dialog is what the server sees
+    assert!(s.wait_for("vt100\r\nroot@ssh", 10.0, true).unwrap(), "{}", s.buf.lock());
+    s.close();
+    // SFTP for that terminal uses the same key
+    let c = SftpClient::open(HopSpec { host: "127.0.0.1".into(), port: srv.port, username: "tester".into(), password: String::new(), identity: key.to_string_lossy().to_string() }).unwrap();
+    assert!(c.list("/").is_ok());
+    // a different key is refused
+    let Some(other) = keypair("other") else { return };
+    let err = Session::new(2, "k", true).connect(ssh_spec(srv.port, "", &other.to_string_lossy(), "xterm")).unwrap_err();
+    assert!(err.contains("authentication failed"), "{err}");
+    // a missing key file is reported clearly
+    let err = Session::new(3, "k", true).connect(ssh_spec(srv.port, "", "/no/such/key", "xterm")).unwrap_err();
+    assert!(err.contains("SSH key file not found"), "{err}");
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    let _ = std::fs::remove_dir_all(other.parent().unwrap());
+}
+
+#[test]
+fn kerberos_profiles_fail_before_any_network_traffic() {
+    // nothing listens on this port: a network attempt would fail differently
+    let port = free_port();
+    let s = Session::new(1, "gss", true);
+    let mut spec = ssh_spec(port, "", "", "xterm");
+    if let ConnSpec::Ssh { gss, .. } = &mut spec {
+        *gss = true;
+    }
+    let err = s.connect(spec).unwrap_err();
+    assert!(err.contains("Kerberos is unavailable"), "{err}");
+}
+
+#[test]
+fn raw_tcp_passes_bytes_unchanged() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        // bytes that Telnet would treat as negotiation (IAC DO NAWS) must arrive as they are
+        sock.write_all(b"console> \xff\xfd\x1f").unwrap();
+        let mut buf = [0u8; 64];
+        let n = sock.read(&mut buf).unwrap_or(0);
+        let _ = tx.send(buf[..n].to_vec());
+    });
+    let s = Session::new(1, "raw", true);
+    s.connect(ConnSpec::Raw { host: "127.0.0.1".into(), port }).unwrap();
+    assert_eq!(s.conn_kind(), "Raw TCP");
+    assert_eq!(s.label(), format!("Raw TCP 127.0.0.1:{port}"));
+    assert!(s.wait_for("console> ", 5.0, true).unwrap());
+    // no Telnet reply was sent; what the user types goes out unescaped
+    s.send("\u{ff}x");
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(got, "\u{ff}x".as_bytes());
+    s.close();
+}
+
+#[test]
+fn telnet_tells_the_server_the_window_size() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.write_all(&[255, 253, 31]).unwrap(); // IAC DO NAWS
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(200))).ok();
+        let mut all = Vec::new();
+        let mut buf = [0u8; 256];
+        for _ in 0..20 {
+            if let Ok(n) = sock.read(&mut buf) {
+                all.extend_from_slice(&buf[..n]);
+            }
+            let _ = tx.send(all.clone());
+        }
+    });
+    let s = Session::new(1, "tn", true);
+    s.connect(ConnSpec::Telnet { host: "127.0.0.1".into(), port }).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    s.resize(120, 40);
+    let mut last = Vec::new();
+    while let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        last = v;
+        if last.windows(4).any(|w| w == [0, 120, 0, 40]) {
+            break;
+        }
+    }
+    // first the current size (80x24), then the new one after the resize
+    assert!(last.starts_with(&[255, 251, 31, 255, 250, 31, 0, 80, 0, 24, 255, 240]), "{last:?}");
+    assert!(last.windows(4).any(|w| w == [0, 120, 0, 40]), "{last:?}");
+    s.close();
 }

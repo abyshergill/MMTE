@@ -43,6 +43,32 @@ to choose the interpreter. Plugins are `.py` files in `plugins/` (next to the pr
 `~/.modern_multi_terminal_emulator/plugins`; see `plugins/example_hello.py` and the **Plugins** menu
 (`api.add_menu_action`, `api.add_script_function`, `api.on_output`, `api.send`, `api.status`, ...).
 
+## Appearance
+
+**View → Appearance** sets the terminal typeface (any installed fixed-width font; default Consolas,
+falling back to the built-in monospace font), font size (default 14), terminal foreground and background,
+and the cursor shape (**Block** or **Line**; both blink). The small sun / moon icon in the header switches
+between the light and dark interface. Default terminal colours follow the theme, and colours you pick
+yourself win over it (*Use theme default* goes back). Every choice is applied at once and remembered.
+
+The View menu also holds **Terminal Syntax Highlighting**, **Open vi / vim / nano in Built-in Editor**
+(off by default: editors run in the terminal) and **Show/Hide Sidebar** (Ctrl+B; while a terminal is
+connected on Windows / Linux, Ctrl+letters go to the remote program instead).
+
+## Connections
+
+- **SSH**: password, SSH agent, `~/.ssh` keys or a **key file** chosen in the dialog (OpenSSH format; with
+  a key file the password unlocks an encrypted key), and **terminal type** xterm or vt100. Profiles store
+  host, user, port, key path and terminal type, never the password. Kerberos (GSSAPI) is not available in
+  this SSH client; an older profile that asks for it fails with a clear message until you clear it.
+- **Telnet** reports the window size to the device (NAWS), so long lines wrap and full-screen editors fit.
+  `Ctrl+]` (or `Ctrl+5`) leaves a direct Telnet tab. Inside SSH the same key reaches a nested telnet client
+  (type `quit` at `telnet>`). `Ctrl+[` sends Escape.
+- **Raw TCP** (Connection → Raw TCP...): a UTF-8 console over plain TCP with saved profiles. There is no
+  Telnet negotiation and no encryption, so prefer SSH for anything sensitive.
+- On Windows / Linux, `Ctrl+V` and `Ctrl+X` go to the remote program (nano: next page / exit); paste with
+  `Ctrl+Shift+V` or the right-click menu.
+
 ## Macro recording: Python or Tera Term
 
 **Utility → Macro format** chooses what a recording is saved as. With Python 3 installed the default is
@@ -98,6 +124,6 @@ paramiko is not available.
 
 ## Developer switches
 
-`MMTE_SCREENSHOT=out.png` saves a screenshot and quits; `MMTE_DEMO=1` pre-fills the terminal;
-`MMTE_DEMO_WINDOW=ssh|telnet|serial|suite|profiles|plugins|samples|about|editor|ai|llm|rag` opens a window;
+`MMTE_SCREENSHOT=out.png` saves a screenshot and quits; `MMTE_DEMO=1` pre-fills the terminal; `MMTE_DEMO_LIGHT=1` shows the light theme without saving it;
+`MMTE_DEMO_WINDOW=ssh|telnet|raw|serial|suite|profiles|plugins|samples|about|editor|ai|llm|rag` opens a window;
 `MMTE_AUTOTELNET=host:port` connects at start-up.

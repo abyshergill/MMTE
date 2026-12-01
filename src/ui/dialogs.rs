@@ -12,7 +12,8 @@ pub const BAUD_RATES: &[u32] = &[300, 1200, 2400, 4800, 9600, 14400, 19200, 3840
 
 pub enum Action {
     Connect(ConnSpec),
-    SaveSshProfile { name: String, host: String, user: String, port: u16 },
+    SaveSshProfile { name: String, host: String, user: String, port: u16, identity: String, gss: bool, term: String },
+    SaveRawProfile { name: String, host: String, port: u16 },
     SaveTelnetProfile { name: String, host: String, port: u16 },
     Rename(String),
     Error(String, String),
@@ -31,8 +32,23 @@ pub struct SshForm {
     user: String,
     password: String,
     port: String,
+    identity: String,
+    term: String,
+    gss: bool,
+    /// Kerberos cannot be turned on here; an old profile that has it may only clear it.
+    gss_editable: bool,
     save: bool,
     first: bool,
+}
+
+#[derive(Default)]
+pub struct RawForm {
+    profiles: serde_json::Map<String, serde_json::Value>,
+    profile: String,
+    name: String,
+    host: String,
+    port: String,
+    save: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +75,7 @@ pub enum Dlg {
     None,
     Ssh(SshForm),
     Telnet(TelnetForm),
+    Raw(RawForm),
     Serial(SerialForm),
     Rename(String, bool),
     About,
@@ -107,7 +124,7 @@ impl Dialogs {
     }
 
     pub fn open_ssh(&mut self, store: &ProfileStore, profile: Option<&str>) {
-        let mut f = SshForm { port: "22".into(), save: true, first: true, ..Default::default() };
+        let mut f = SshForm { port: "22".into(), term: "xterm".into(), save: true, first: true, ..Default::default() };
         if let Some(p) = profile {
             Self::load_ssh(&mut f, store, p);
         }
@@ -121,7 +138,17 @@ impl Dialogs {
             f.host = p["host"].as_str().unwrap_or("").to_string();
             f.user = p["username"].as_str().unwrap_or("").to_string();
             f.port = p["port"].as_u64().unwrap_or(22).to_string();
+            // a password is never stored in a profile, and must not leak from one profile to another
+            f.password.clear();
+            f.identity = p["identity"].as_str().unwrap_or("").to_string();
+            f.gss = p["gss"].as_bool().unwrap_or(false);
+            f.gss_editable = f.gss;
+            f.term = p["term"].as_str().filter(|t| !t.is_empty()).unwrap_or("xterm").to_string();
         }
+    }
+
+    pub fn open_raw(&mut self, profiles: serde_json::Map<String, serde_json::Value>) {
+        self.current = Dlg::Raw(RawForm { profiles, port: "23".into(), save: true, ..Default::default() });
     }
 
     pub fn open_telnet(&mut self, store: &ProfileStore, profile: Option<&str>) {
@@ -202,9 +229,33 @@ impl Dialogs {
                         ui.label("Port");
                         ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(80.0));
                         ui.end_row();
+                        ui.label("Key file");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut f.identity).hint_text("Optional OpenSSH private key path").desired_width(184.0));
+                            if ui.button("Browse...").clicked() {
+                                let mut dlg = rfd::FileDialog::new().set_title("Choose an OpenSSH private key");
+                                if let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir()) {
+                                    dlg = dlg.set_directory(dir);
+                                }
+                                if let Some(p) = dlg.pick_file() {
+                                    f.identity = p.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("GSSAPI");
+                        ui.add_enabled(f.gss_editable, egui::Checkbox::new(&mut f.gss, "Kerberos unavailable in this SSH client"));
+                        ui.end_row();
+                        ui.label("Terminal type");
+                        egui::ComboBox::from_id_salt("ssh_term").selected_text(f.term.clone()).show_ui(ui, |ui| {
+                            for t in ["xterm", "vt100"] {
+                                ui.selectable_value(&mut f.term, t.to_string(), t);
+                            }
+                        });
+                        ui.end_row();
                     });
                     ui.checkbox(&mut f.save, "Save/update profile");
-                    theme::hint(ui, "Leave the password empty to use your SSH agent or ~/.ssh keys.");
+                    theme::hint(ui, "Leave the password empty to use your SSH agent or ~/.ssh keys. With a key file, the password unlocks an encrypted key. Passwords and keys are never saved.");
                     ui.add_space(8.0);
                     let mut go = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !f.host.is_empty();
                     ui.horizontal(|ui| {
@@ -221,9 +272,9 @@ impl Dialogs {
                         } else if let Ok(port) = f.port.trim().parse::<u16>() {
                             if f.save {
                                 let name = if f.name.trim().is_empty() { f.host.trim().to_string() } else { f.name.trim().to_string() };
-                                actions.push(Action::SaveSshProfile { name, host: f.host.trim().into(), user: f.user.trim().into(), port });
+                                actions.push(Action::SaveSshProfile { name, host: f.host.trim().into(), user: f.user.trim().into(), port, identity: f.identity.trim().into(), gss: f.gss, term: f.term.clone() });
                             }
-                            actions.push(Action::Connect(ConnSpec::Ssh { host: f.host.trim().into(), username: f.user.trim().into(), password: f.password.clone(), port, look_for_keys: true }));
+                            actions.push(Action::Connect(ConnSpec::Ssh { host: f.host.trim().into(), username: f.user.trim().into(), password: f.password.clone(), port, look_for_keys: true, identity: f.identity.trim().into(), term: f.term.clone(), gss: f.gss }));
                             close = true;
                         } else {
                             actions.push(Action::Error("Invalid port".into(), "Port must be numeric.".into()));
@@ -285,6 +336,68 @@ impl Dialogs {
                                 close = true;
                             } else {
                                 actions.push(Action::Error("Invalid port".into(), "Port must be numeric.".into()));
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dlg::Raw(f) => {
+                dialog_window("Raw TCP (unencrypted)").show(ctx, |ui| {
+                    ui.heading("Raw TCP Connection");
+                    ui.add_space(6.0);
+                    egui::Grid::new("raw_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                        ui.label("Saved profile");
+                        let mut chosen: Option<String> = None;
+                        egui::ComboBox::from_id_salt("raw_profile").width(260.0).selected_text(if f.profile.is_empty() { "(none)".to_string() } else { f.profile.clone() }).show_ui(ui, |ui| {
+                            if ui.selectable_label(f.profile.is_empty(), "(none)").clicked() {
+                                chosen = Some(String::new());
+                            }
+                            let mut names: Vec<String> = f.profiles.keys().cloned().collect();
+                            names.sort();
+                            for n in names {
+                                if ui.selectable_label(f.profile == n, &n).clicked() {
+                                    chosen = Some(n);
+                                }
+                            }
+                        });
+                        if let Some(n) = chosen {
+                            f.profile = n.clone();
+                            if let Some(p) = f.profiles.get(&n) {
+                                f.name = n;
+                                f.host = p["host"].as_str().unwrap_or("").into();
+                                f.port = p["port"].as_u64().unwrap_or(23).to_string();
+                            }
+                        }
+                        ui.end_row();
+                        ui.label("Profile name");
+                        ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(260.0));
+                        ui.end_row();
+                        ui.label("Host/IP");
+                        ui.add(egui::TextEdit::singleline(&mut f.host).desired_width(260.0));
+                        ui.end_row();
+                        ui.label("Port");
+                        ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(80.0));
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut f.save, "Save/update profile");
+                    theme::hint(ui, "UTF-8 console over plain TCP: no Telnet negotiation and no encryption. Prefer SSH for sensitive sessions.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::accent_button("Connect")).clicked() {
+                            if f.host.trim().is_empty() {
+                                actions.push(Action::Error("Missing host".into(), "Enter the host/IP.".into()));
+                            } else if let Ok(port) = f.port.trim().parse::<u16>().map_err(|_| ()).and_then(|p| if p == 0 { Err(()) } else { Ok(p) }) {
+                                if f.save {
+                                    let name = if f.name.trim().is_empty() { format!("{}:{}", f.host.trim(), port) } else { f.name.trim().to_string() };
+                                    actions.push(Action::SaveRawProfile { name, host: f.host.trim().into(), port });
+                                }
+                                actions.push(Action::Connect(ConnSpec::Raw { host: f.host.trim().into(), port }));
+                                close = true;
+                            } else {
+                                actions.push(Action::Error("Invalid port".into(), "Port must be a number from 1 to 65535.".into()));
                             }
                         }
                         if ui.button("Cancel").clicked() {
@@ -416,8 +529,8 @@ impl Dialogs {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
-                                        ui.label(RichText::new(*title).strong().color(theme::TERM_ACCENT));
-                                        ui.label(RichText::new(*desc).color(theme::DIM));
+                                        ui.label(RichText::new(*title).strong().color(theme::term_accent()));
+                                        ui.label(RichText::new(*desc).color(theme::dim()));
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui.button("Open in editor").clicked() {
@@ -441,15 +554,15 @@ impl Dialogs {
                         }
                         for p in plugins {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(if p.loaded { "OK" } else { "FAILED" }).color(if p.loaded { theme::OK } else { theme::ERR }).strong());
+                                ui.label(RichText::new(if p.loaded { "OK" } else { "FAILED" }).color(if p.loaded { theme::ok() } else { theme::err() }).strong());
                                 ui.label(RichText::new(format!("{} {}", p.name, p.version)).strong());
                             });
-                            ui.label(RichText::new(p.path.display().to_string()).color(theme::MUTE).size(12.0));
+                            ui.label(RichText::new(p.path.display().to_string()).color(theme::mute()).size(12.0));
                             if !p.description.is_empty() {
                                 ui.label(&p.description);
                             }
                             if !p.error.is_empty() {
-                                ui.label(RichText::new(format!("Error: {}", p.error)).color(theme::ERR));
+                                ui.label(RichText::new(format!("Error: {}", p.error)).color(theme::err()));
                             }
                             ui.separator();
                         }
@@ -548,12 +661,12 @@ impl Dialogs {
             let mut choice: Option<&'static str> = None;
             egui::Window::new("\u{26A0} Playlist Gate Triggered").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.set_width(520.0);
-                ui.label(RichText::new("Execution Handoff Failed").color(theme::ERR).heading());
-                ui.label(RichText::new(format!("Script: '{}'\nReason: {}", g.script, g.reason)).color(theme::DIM));
+                ui.label(RichText::new("Execution Handoff Failed").color(theme::err()).heading());
+                ui.label(RichText::new(format!("Script: '{}'\nReason: {}", g.script, g.reason)).color(theme::dim()));
                 ui.label(RichText::new("Terminal Output Context (last 250 chars):").strong());
-                egui::Frame::new().fill(theme::TERM_BG).inner_margin(6.0).show(ui, |ui| {
+                egui::Frame::new().fill(theme::term_bg()).inner_margin(6.0).show(ui, |ui| {
                     ui.set_min_height(80.0);
-                    ui.label(RichText::new(if g.tail.trim().is_empty() { "[No recent terminal output]" } else { g.tail.as_str() }).monospace().color(theme::TERM_FG));
+                    ui.label(RichText::new(if g.tail.trim().is_empty() { "[No recent terminal output]" } else { g.tail.as_str() }).monospace().color(theme::term_fg()));
                 });
                 ui.horizontal(|ui| {
                     if ui.button("+15s More Time").clicked() {

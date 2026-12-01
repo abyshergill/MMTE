@@ -17,6 +17,8 @@ pub struct HopSpec {
     pub port: u16,
     pub username: String,
     pub password: String,
+    /// Optional private key file (the terminal's SSH key, so SFTP logs in the same way).
+    pub identity: String,
 }
 
 impl std::fmt::Debug for HopSpec {
@@ -68,7 +70,7 @@ fn connect_chain(chain: &[HopSpec]) -> Result<ssh2::Session, String> {
     let last = chain.last().ok_or("no hops")?;
     let look = last.password.is_empty();
     if chain.len() == 1 {
-        return ssh_session(&last.host, last.port, &last.username, &last.password, look);
+        return ssh_session(&last.host, last.port, &last.username, &last.password, &last.identity, look);
     }
     // dedicated session to the previous hop, used only to carry this tunnel
     let tunnel_sess = connect_chain(&chain[..chain.len() - 1])?;
@@ -80,7 +82,7 @@ fn connect_chain(chain: &[HopSpec]) -> Result<ssh2::Session, String> {
         pump(tunnel_sess, channel, stream);
     });
     let tcp = TcpStream::connect(("127.0.0.1", local_port)).map_err(|e| e.to_string())?;
-    ssh_session_over(tcp, &last.host, last.port, &last.username, &last.password, look)
+    ssh_session_over(tcp, &last.host, last.port, &last.username, &last.password, &last.identity, look)
 }
 
 /// Copy bytes both ways between a TCP stream and an SSH channel until either side closes.

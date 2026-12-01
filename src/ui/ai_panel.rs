@@ -345,10 +345,10 @@ impl AiPanel {
         if !self.open {
             return;
         }
-        egui::Panel::right("ai_panel").default_size(420.0).min_size(320.0).resizable(true).frame(egui::Frame::default().fill(theme::BG1).inner_margin(egui::Margin::same(12))).show(ui, |ui| {
+        egui::Panel::right("ai_panel").default_size(420.0).min_size(320.0).resizable(true).frame(egui::Frame::default().fill(theme::bg1()).inner_margin(egui::Margin::same(12))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("AI TEST ENGINEER").strong().size(14.0));
-                let (txt, col) = if self.auto_mode { ("AUTO-RUN", theme::ERR) } else { ("ASK FIRST", theme::WARN) };
+                let (txt, col) = if self.auto_mode { ("AUTO-RUN", theme::err()) } else { ("ASK FIRST", theme::warn()) };
                 ui.label(RichText::new(txt).color(col).strong().size(11.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("LLM Settings").clicked() {
@@ -363,7 +363,7 @@ impl AiPanel {
                 });
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Memory").color(theme::MUTE).size(12.0));
+                ui.label(RichText::new("Memory").color(theme::mute()).size(12.0));
                 let names = self.shared.rag.lock().list_names();
                 let cur = self.selected_rag.clone().unwrap_or_else(|| "(application guide only)".into());
                 egui::ComboBox::from_id_salt("ai_rag").width(240.0).selected_text(cur).show_ui(ui, |ui| {
@@ -380,38 +380,38 @@ impl AiPanel {
             ui.add_space(4.0);
             let input_h = 90.0;
             let avail = ui.available_height() - input_h - 118.0;
-            egui::Frame::new().fill(theme::BG0).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+            egui::Frame::new().fill(theme::bg0()).stroke(egui::Stroke::new(1.0, theme::line())).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
                 egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).max_height(avail.max(120.0)).min_scrolled_height(avail.max(120.0)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if self.chat.is_empty() {
-                        ui.label(RichText::new("Ask about your terminals, logs or devices.\nTry: \"analyze the recent log\" or \"run uname -a in the terminal\".").color(theme::MUTE));
+                        ui.label(RichText::new("Ask about your terminals, logs or devices.\nTry: \"analyze the recent log\" or \"run uname -a in the terminal\".").color(theme::mute()));
                     }
                     for l in &self.chat {
                         match l.kind {
                             Kind::User => {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new("User:").color(theme::INFO).strong());
+                                ui.label(RichText::new("User:").color(theme::info()).strong());
                                 ui.label(&l.text);
                             }
                             Kind::AiHeader => {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(&l.text).color(theme::OK).strong());
+                                ui.label(RichText::new(&l.text).color(theme::ok()).strong());
                             }
                             Kind::Ai => {
                                 ui.label(&l.text);
                             }
                             Kind::Note => {
-                                ui.label(RichText::new(&l.text).italics().color(theme::TERM_ACCENT));
+                                ui.label(RichText::new(&l.text).italics().color(theme::term_accent()));
                             }
                             Kind::Warn => {
-                                ui.label(RichText::new(&l.text).italics().color(theme::WARN));
+                                ui.label(RichText::new(&l.text).italics().color(theme::warn()));
                             }
                             Kind::Err => {
-                                ui.label(RichText::new(&l.text).color(theme::ERR));
+                                ui.label(RichText::new(&l.text).color(theme::err()));
                             }
                             Kind::Action => {
-                                egui::Frame::new().fill(theme::TERM_BG).inner_margin(6.0).corner_radius(6.0).show(ui, |ui| {
-                                    ui.label(RichText::new(&l.text).monospace().color(theme::TERM_FG).size(12.0));
+                                egui::Frame::new().fill(theme::term_bg()).inner_margin(6.0).corner_radius(6.0).show(ui, |ui| {
+                                    ui.label(RichText::new(&l.text).monospace().color(theme::term_fg()).size(12.0));
                                 });
                             }
                         }
@@ -421,7 +421,7 @@ impl AiPanel {
             ui.add_space(4.0);
             if !self.status.is_empty() {
                 let dots = ".".repeat(((ui.input(|i| i.time) * 3.0) as usize % 4) + 1);
-                ui.label(RichText::new(format!("{}{}", self.status.trim_end_matches('.'), dots)).color(theme::DIM).size(12.0));
+                ui.label(RichText::new(format!("{}{}", self.status.trim_end_matches('.'), dots)).color(theme::dim()).size(12.0));
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
             ui.horizontal(|ui| {
@@ -431,7 +431,7 @@ impl AiPanel {
                 }
                 ui.checkbox(&mut self.attach, "Attach terminal output");
             });
-            ui.label(RichText::new(if self.auto_mode { "The AI runs the commands it decides on straight in the terminal." } else { "The AI prepares commands and asks your permission before sending them." }).color(theme::MUTE).size(11.5));
+            ui.label(RichText::new(if self.auto_mode { "The AI runs the commands it decides on straight in the terminal." } else { "The AI prepares commands and asks your permission before sending them." }).color(theme::mute()).size(11.5));
             let r = ui.add(egui::TextEdit::multiline(&mut self.input).desired_rows(3).desired_width(f32::INFINITY).hint_text("Message the AI (Enter to send, Shift+Enter for a new line)"));
             if self.focus_input {
                 r.request_focus();
@@ -510,11 +510,11 @@ impl AiPanel {
         let mut new_terminal = false;
         egui::Window::new(if dlg.approval { "Approve AI commands" } else { "Run in Terminal" }).collapsible(false).resizable(true).default_size([560.0, 520.0]).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.heading(if dlg.approval { "The AI wants to run these commands" } else { "Run commands in terminals" });
-            ui.label(RichText::new("COMMANDS  (one per line)").size(11.5).color(theme::MUTE).strong());
+            ui.label(RichText::new("COMMANDS  (one per line)").size(11.5).color(theme::mute()).strong());
             ui.add(egui::TextEdit::multiline(&mut dlg.commands).code_editor().desired_rows(6).desired_width(f32::INFINITY));
             ui.add_space(4.0);
-            ui.label(RichText::new("TERMINALS").size(11.5).color(theme::MUTE).strong());
-            egui::Frame::new().fill(theme::BG0).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+            ui.label(RichText::new("TERMINALS").size(11.5).color(theme::mute()).strong());
+            egui::Frame::new().fill(theme::bg0()).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                     for s in &sessions {
                         let live = s.is_connected();
@@ -524,7 +524,7 @@ impl AiPanel {
                                 if on { dlg.checked.push(s.id) } else { dlg.checked.retain(|i| *i != s.id) }
                             }
                             ui.label(RichText::new(s.name()).strong());
-                            ui.label(RichText::new(if live { s.label() } else { "not connected".into() }).color(if live { theme::OK } else { theme::MUTE }).size(12.0));
+                            ui.label(RichText::new(if live { s.label() } else { "not connected".into() }).color(if live { theme::ok() } else { theme::mute() }).size(12.0));
                             if !live {
                                 ui.menu_button("Connect\u{2026}", |ui| {
                                     for (label, kind) in [("SSH...", "ssh"), ("Telnet...", "telnet"), ("Serial...", "serial")] {
@@ -683,10 +683,10 @@ impl AiPanel {
             });
             ui.checkbox(&mut f.redact, "Mask passwords/tokens in terminal output sent to cloud models");
             if f.provider == "Local GGUF File" {
-                ui.label(RichText::new("This build does not run .gguf files in-process. Serve the file with Ollama or llama-server and choose that provider.").color(theme::WARN).size(12.0));
+                ui.label(RichText::new("This build does not run .gguf files in-process. Serve the file with Ollama or llama-server and choose that provider.").color(theme::warn()).size(12.0));
             }
             if !f.status.is_empty() {
-                ui.label(RichText::new(&f.status).color(theme::DIM).size(12.0));
+                ui.label(RichText::new(&f.status).color(theme::dim()).size(12.0));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -764,7 +764,7 @@ impl AiPanel {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
-                    ui.label(RichText::new("MEMORIES").size(11.5).color(theme::MUTE).strong());
+                    ui.label(RichText::new("MEMORIES").size(11.5).color(theme::mute()).strong());
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         if ui.selectable_label(f.selected.is_empty(), "+ New memory").clicked() {
                             load = Some(String::new());
@@ -803,17 +803,17 @@ impl AiPanel {
                                 f.files.extend(files);
                             }
                         }
-                        ui.label(RichText::new(format!("{} file(s) queued", f.files.len())).color(theme::DIM).size(12.0));
+                        ui.label(RichText::new(format!("{} file(s) queued", f.files.len())).color(theme::dim()).size(12.0));
                     });
                     if let Some(m) = rag.lock().memories.get(&f.selected).and_then(|v| v.as_object()) {
                         let n = m.get("text_entries").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                        ui.label(RichText::new(format!("{n} stored entr{}", if n == 1 { "y" } else { "ies" })).color(theme::DIM).size(12.0));
+                        ui.label(RichText::new(format!("{n} stored entr{}", if n == 1 { "y" } else { "ies" })).color(theme::dim()).size(12.0));
                     }
                     if built_in {
-                        ui.label(RichText::new("The built-in application guide cannot be modified.").color(theme::MUTE).size(12.0));
+                        ui.label(RichText::new("The built-in application guide cannot be modified.").color(theme::mute()).size(12.0));
                     }
                     if !f.status.is_empty() {
-                        ui.label(RichText::new(&f.status).color(theme::DIM).size(12.0));
+                        ui.label(RichText::new(&f.status).color(theme::dim()).size(12.0));
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {

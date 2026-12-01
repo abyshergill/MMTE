@@ -11,8 +11,12 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub enum ConnSpec {
-    Ssh { host: String, username: String, password: String, port: u16, look_for_keys: bool },
+    /// `identity`: optional OpenSSH private key file; `term`: TERM sent to the server (xterm /
+    /// vt100); `gss`: Kerberos requested by an older profile (not available in this SSH client).
+    Ssh { host: String, username: String, password: String, port: u16, look_for_keys: bool, identity: String, term: String, gss: bool },
     Telnet { host: String, port: u16 },
+    /// Plain TCP console: no Telnet negotiation and no encryption.
+    Raw { host: String, port: u16 },
     Serial { port: String, baud: u32, bytesize: u8, parity: char, stopbits: f32 },
 }
 
@@ -22,6 +26,7 @@ impl std::fmt::Debug for ConnSpec {
         match self {
             ConnSpec::Ssh { host, username, port, .. } => write!(f, "Ssh {{ host: {host:?}, username: {username:?}, port: {port}, password: <redacted> }}"),
             ConnSpec::Telnet { host, port } => write!(f, "Telnet {{ host: {host:?}, port: {port} }}"),
+            ConnSpec::Raw { host, port } => write!(f, "Raw {{ host: {host:?}, port: {port} }}"),
             ConnSpec::Serial { port, baud, .. } => write!(f, "Serial {{ port: {port:?}, baud: {baud} }}"),
         }
     }
@@ -41,6 +46,7 @@ impl ConnSpec {
         match self {
             ConnSpec::Ssh { .. } => "SSH",
             ConnSpec::Telnet { .. } => "Telnet",
+            ConnSpec::Raw { .. } => "Raw TCP",
             ConnSpec::Serial { .. } => "Serial",
         }
     }
@@ -49,6 +55,7 @@ impl ConnSpec {
         match self {
             ConnSpec::Ssh { host, .. } => format!("SSH {host}"),
             ConnSpec::Telnet { host, .. } => format!("Telnet {host}"),
+            ConnSpec::Raw { host, port } => format!("Raw TCP {host}:{port}"),
             ConnSpec::Serial { port, baud, .. } => format!("Serial {port} @ {baud}"),
         }
     }
@@ -57,6 +64,7 @@ impl ConnSpec {
         match self {
             ConnSpec::Ssh { host, username, port, .. } => format!("connect '{host} /ssh /user={username} /passwd=PASSWORD /port={port}'"),
             ConnSpec::Telnet { host, port } => format!("connect '{host} /telnet /port={port}'"),
+            ConnSpec::Raw { host, port } => format!("(raw TCP {host}:{port}: connect the terminal before replaying)"),
             ConnSpec::Serial { port, baud, .. } => format!("(serial {port} @ {baud}: connect the terminal before replaying)"),
         }
     }
@@ -73,6 +81,8 @@ impl ConnSpec {
                 port
             ),
             ConnSpec::Telnet { host, port } => format!("connect_telnet({}, port={})", crate::macrorec::py_repr(host), port),
+            // scripts cannot open raw TCP; connect the terminal first
+            ConnSpec::Raw { .. } => String::new(),
             ConnSpec::Serial { port, baud, .. } => format!("connect_serial({}, {})", crate::macrorec::py_repr(port), baud),
         }
     }
@@ -117,9 +127,13 @@ pub fn connect(spec: ConnSpec, sink: Arc<dyn Sink>, cols: u16, rows: u16) -> Res
     let (tx, rx) = unbounded::<Cmd>();
     let alive = Arc::new(AtomicBool::new(true));
     match spec.clone() {
-        ConnSpec::Ssh { host, username, password, port, look_for_keys } => {
+        ConnSpec::Ssh { host, username, password, port, look_for_keys, identity, term, gss } => {
+            if gss {
+                // libssh2 has no GSSAPI: say so before any network traffic
+                return Err("Kerberos is unavailable in this SSH client. To use a password or key, clear Kerberos in the SSH profile.".into());
+            }
             sink.message(&format!("\r\n[SSH connecting to {host}:{port} as {username}]\r\n"));
-            let (sess, mut channel) = ssh_open(&host, port, &username, &password, look_for_keys, cols, rows)?;
+            let (sess, mut channel) = ssh_open(&host, port, &username, &password, &identity, look_for_keys, &term, cols, rows)?;
             sink.message("\r\n[SSH connected with interactive PTY]\r\n");
             let alive2 = alive.clone();
             std::thread::spawn(move || {
@@ -176,53 +190,8 @@ pub fn connect(spec: ConnSpec, sink: Arc<dyn Sink>, cols: u16, rows: u16) -> Res
                 sink.closed();
             });
         }
-        ConnSpec::Telnet { host, port } => {
-            let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("host not found")?;
-            let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
-            stream.set_read_timeout(Some(Duration::from_millis(15))).ok();
-            stream.set_nodelay(true).ok();
-            sink.message(&format!("[Telnet connected to {host}:{port}]\r\n"));
-            let alive2 = alive.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                let mut proto = TelnetProtocol::default();
-                let mut buf = [0u8; 4096];
-                'outer: loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let (payload, replies) = proto.feed(&buf[..n]);
-                            if !replies.is_empty() {
-                                let _ = stream.write_all(&replies);
-                            }
-                            if !payload.is_empty() {
-                                sink.bytes(&payload);
-                            }
-                        }
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                        Err(e) => {
-                            sink.message(&format!("\r\n[Telnet read error: {e}]\r\n"));
-                            break;
-                        }
-                    }
-                    while let Ok(cmd) = rx.try_recv() {
-                        match cmd {
-                            Cmd::Data(d) => {
-                                if stream.write_all(&TelnetProtocol::escape(&d)).is_err() {
-                                    break 'outer;
-                                }
-                            }
-                            Cmd::Resize(..) => {}
-                            Cmd::Close => break 'outer,
-                        }
-                    }
-                }
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                alive2.store(false, Ordering::SeqCst);
-                sink.message("\r\n[Telnet session closed]\r\n");
-                sink.closed();
-            });
-        }
+        ConnSpec::Telnet { host, port } => tcp_session(&host, port, true, sink, rx, alive.clone(), cols, rows)?,
+        ConnSpec::Raw { host, port } => tcp_session(&host, port, false, sink, rx, alive.clone(), cols, rows)?,
         ConnSpec::Serial { port, baud, bytesize, parity, stopbits } => {
             let data_bits = match bytesize {
                 5 => serialport::DataBits::Five,
@@ -279,20 +248,88 @@ pub fn connect(spec: ConnSpec, sink: Arc<dyn Sink>, cols: u16, rows: u16) -> Res
     Ok(Conn { spec, tx, alive })
 }
 
+/// Telnet (`telnet = true`) or a raw TCP console. Telnet strips IAC negotiation and reports the
+/// window size when the server asks for it (NAWS); raw TCP passes bytes through unchanged.
+#[allow(clippy::too_many_arguments)]
+fn tcp_session(host: &str, port: u16, telnet: bool, sink: Arc<dyn Sink>, rx: crossbeam_channel::Receiver<Cmd>, alive: Arc<AtomicBool>, cols: u16, rows: u16) -> Result<(), String> {
+    let label = if telnet { "Telnet" } else { "Raw TCP" };
+    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("host not found")?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_millis(15))).ok();
+    stream.set_nodelay(true).ok();
+    sink.message(&format!("[{label} connected to {host}:{port}]\r\n"));
+    std::thread::spawn(move || {
+        let mut stream = stream;
+        let mut proto = TelnetProtocol::with_size(cols, rows);
+        let mut buf = [0u8; 4096];
+        'outer: loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let payload = if telnet {
+                        let (payload, replies) = proto.feed(&buf[..n]);
+                        if !replies.is_empty() {
+                            let _ = stream.write_all(&replies);
+                        }
+                        payload
+                    } else {
+                        buf[..n].to_vec()
+                    };
+                    if !payload.is_empty() {
+                        sink.bytes(&payload);
+                    }
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => {
+                    sink.message(&format!("\r\n[{label} read error: {e}]\r\n"));
+                    break;
+                }
+            }
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Cmd::Data(d) => {
+                        let bytes = if telnet { TelnetProtocol::escape(&d) } else { d };
+                        if stream.write_all(&bytes).is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Cmd::Resize(c, r) => {
+                        if let Some(update) = proto.resize(c, r) {
+                            if telnet && stream.write_all(&update).is_err() {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Cmd::Close => break 'outer,
+                }
+            }
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        alive.store(false, Ordering::SeqCst);
+        sink.message(&format!("\r\n[{label} session closed]\r\n"));
+        sink.closed();
+    });
+    Ok(())
+}
+
 /// Open an SSH session with an interactive shell on a PTY (non-blocking afterwards).
+#[allow(clippy::too_many_arguments)]
 fn ssh_open(
     host: &str,
     port: u16,
     username: &str,
     password: &str,
+    identity: &str,
     look_for_keys: bool,
+    term: &str,
     cols: u16,
     rows: u16,
 ) -> Result<(ssh2::Session, ssh2::Channel), String> {
-    let sess = ssh_session(host, port, username, password, look_for_keys)?;
+    let sess = ssh_session(host, port, username, password, identity, look_for_keys)?;
     let mut channel = sess.channel_session().map_err(|e| e.to_string())?;
+    let term = if term.trim().is_empty() { "xterm" } else { term.trim() };
     channel
-        .request_pty("xterm", None, Some((cols.max(20) as u32, rows.max(5) as u32, 0, 0)))
+        .request_pty(term, None, Some((cols.max(20) as u32, rows.max(5) as u32, 0, 0)))
         .map_err(|e| e.to_string())?;
     channel.shell().map_err(|e| e.to_string())?;
     sess.set_blocking(false);
@@ -300,15 +337,23 @@ fn ssh_open(
 }
 
 /// Authenticated blocking SSH session (also used for SFTP).
-pub fn ssh_session(host: &str, port: u16, username: &str, password: &str, look_for_keys: bool) -> Result<ssh2::Session, String> {
+pub fn ssh_session(host: &str, port: u16, username: &str, password: &str, identity: &str, look_for_keys: bool) -> Result<ssh2::Session, String> {
     let addr = (host, port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or("host not found")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
-    ssh_session_over(tcp, host, port, username, password, look_for_keys)
+    ssh_session_over(tcp, host, port, username, password, identity, look_for_keys)
+}
+
+/// `~/` at the start of a key path means the home folder.
+pub fn expand_home(path: &str) -> std::path::PathBuf {
+    match (path.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => std::path::PathBuf::from(path),
+    }
 }
 
 /// Same as [`ssh_session`] but over an already connected stream (used for jump hops).
 /// `host` / `port` name the real server (not the loopback tunnel end) so its host key can be verified.
-pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, password: &str, look_for_keys: bool) -> Result<ssh2::Session, String> {
+pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, password: &str, identity: &str, look_for_keys: bool) -> Result<ssh2::Session, String> {
     tcp.set_nodelay(true).ok();
     let mut sess = ssh2::Session::new().map_err(|e| e.to_string())?;
     sess.set_tcp_stream(tcp);
@@ -318,7 +363,19 @@ pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, p
     crate::hostkeys::verify(&sess, host, port)?;
     let user = if username.is_empty() { std::env::var("USER").unwrap_or_default() } else { username.to_string() };
     let mut last_err = String::from("authentication failed");
-    if !password.is_empty() {
+    // 1. the key file chosen in the profile (the password, if any, unlocks an encrypted key)
+    if !identity.trim().is_empty() {
+        let key = expand_home(identity.trim());
+        if !key.is_file() {
+            return Err(format!("SSH key file not found: {}", key.display()));
+        }
+        let passphrase = if password.is_empty() { None } else { Some(password) };
+        if let Err(e) = sess.userauth_pubkey_file(&user, None, &key, passphrase) {
+            last_err = format!("key {}: {e}", key.display());
+        }
+    }
+    // 2. the password
+    if !sess.authenticated() && !password.is_empty() {
         match sess.userauth_password(&user, password) {
             Ok(()) => {}
             Err(e) => last_err = e.to_string(),
@@ -368,6 +425,7 @@ const SB: u8 = 250;
 const SE: u8 = 240;
 const OPT_ECHO: u8 = 1;
 const OPT_SGA: u8 = 3;
+const OPT_NAWS: u8 = 31;
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum TState {
@@ -381,6 +439,9 @@ enum TState {
 
 #[derive(Default)]
 pub struct TelnetProtocol {
+    /// Window size to report (NAWS, RFC 1073) and whether the server asked for it.
+    size: Option<(u16, u16)>,
+    pub naws_enabled: bool,
     state: TState,
     cmd: u8,
     answered: HashSet<(u8, u8)>,
@@ -429,11 +490,39 @@ impl TelnetProtocol {
         (out, replies)
     }
 
+    /// A protocol that reports `cols` x `rows` when the server asks for the window size.
+    pub fn with_size(cols: u16, rows: u16) -> Self {
+        Self { size: Some((cols, rows)), ..Default::default() }
+    }
+
+    /// Remember a new size; returns the bytes to send when NAWS is active.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Option<Vec<u8>> {
+        let size = (cols.max(20), rows.max(5));
+        self.size = Some(size);
+        self.naws_enabled.then(|| Self::naws(size.0, size.1))
+    }
+
+    /// `IAC SB NAWS <width> <height> IAC SE` (16-bit big endian, IAC bytes doubled).
+    pub fn naws(cols: u16, rows: u16) -> Vec<u8> {
+        let mut out = vec![IAC, SB, OPT_NAWS];
+        out.extend(Self::escape(&[(cols >> 8) as u8, cols as u8, (rows >> 8) as u8, rows as u8]));
+        out.extend([IAC, SE]);
+        out
+    }
+
     fn negotiate(&mut self, cmd: u8, option: u8) -> Vec<u8> {
         if self.answered.contains(&(cmd, option)) || matches!(cmd, WONT | DONT) {
             return vec![];
         }
         self.answered.insert((cmd, option));
+        if cmd == DO && option == OPT_NAWS {
+            if let Some((c, r)) = self.size {
+                self.naws_enabled = true;
+                let mut out = vec![IAC, WILL, OPT_NAWS];
+                out.extend(Self::naws(c, r));
+                return out;
+            }
+        }
         if cmd == WILL {
             vec![IAC, if option == OPT_ECHO || option == OPT_SGA { DO } else { DONT }, option]
         } else {
@@ -488,6 +577,22 @@ mod tests {
         let (a, _) = p.feed(&[b'a', IAC]);
         let (b, _) = p.feed(&[WILL, 24, b'b']);
         assert_eq!([a, b].concat(), b"ab".to_vec());
+    }
+
+    #[test]
+    fn telnet_reports_window_size_when_asked() {
+        let mut p = TelnetProtocol::with_size(100, 30);
+        let (payload, replies) = p.feed(&[IAC, DO, OPT_NAWS, b'o', b'k']);
+        assert_eq!(payload, b"ok".to_vec());
+        assert_eq!(replies, vec![IAC, WILL, OPT_NAWS, IAC, SB, OPT_NAWS, 0, 100, 0, 30, IAC, SE]);
+        assert!(p.naws_enabled);
+        assert_eq!(p.resize(132, 50), Some(TelnetProtocol::naws(132, 50)));
+        // 255 is doubled inside the sub-negotiation
+        assert_eq!(TelnetProtocol::naws(255, 24), vec![IAC, SB, OPT_NAWS, 0, IAC, IAC, 0, 24, IAC, SE]);
+        // without a size (or before the server asks) nothing is sent
+        let mut q = TelnetProtocol::default();
+        assert_eq!(q.feed(&[IAC, DO, OPT_NAWS]).1, vec![IAC, WONT, OPT_NAWS]);
+        assert_eq!(TelnetProtocol::with_size(80, 24).resize(90, 30), None);
     }
 
     #[test]

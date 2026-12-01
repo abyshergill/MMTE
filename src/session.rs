@@ -33,6 +33,10 @@ pub fn set_output_hook(tx: Option<crossbeam_channel::Sender<OutputEvent>>) {
 pub fn set_repaint_context(ctx: eframe::egui::Context) {
     let _ = REPAINT.set(ctx);
 }
+pub fn repaint_context() -> Option<eframe::egui::Context> {
+    REPAINT.get().cloned()
+}
+
 pub fn request_repaint() {
     if let Some(c) = REPAINT.get() {
         c.request_repaint();
@@ -660,7 +664,7 @@ impl Hub {
     pub fn new() -> (Arc<Hub>, crossbeam_channel::Receiver<UiRequest>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         (
-            Arc::new(Hub { sessions: Mutex::new(Vec::new()), active: AtomicU64::new(0), next_id: AtomicU64::new(1), highlight: AtomicBool::new(true), intercept_editors: AtomicBool::new(true), status: Mutex::new("Ready".into()), ui_tx: tx }),
+            Arc::new(Hub { sessions: Mutex::new(Vec::new()), active: AtomicU64::new(0), next_id: AtomicU64::new(1), highlight: AtomicBool::new(true), intercept_editors: AtomicBool::new(false), status: Mutex::new("Ready".into()), ui_tx: tx }),
             rx,
         )
     }

@@ -234,9 +234,9 @@ impl SftpWin {
             let mut open_idx: Option<usize> = None;
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 26.0).show(ui, |ui| {
                 if let Some(e) = &self.error {
-                    ui.label(RichText::new(format!("\u{26A0}  Failed to open this folder: {e}")).color(theme::ERR));
+                    ui.label(RichText::new(format!("\u{26A0}  Failed to open this folder: {e}")).color(theme::err()));
                 } else if self.entries.is_empty() {
-                    ui.label(RichText::new("(this folder is empty)").color(theme::MUTE));
+                    ui.label(RichText::new("(this folder is empty)").color(theme::mute()));
                 }
                 for (i, e) in self.entries.iter().enumerate() {
                     let text = if e.is_dir { format!("\u{1F4C1}  {}", e.name) } else { format!("\u{1F4C4}  {}   ({} bytes)", e.name, e.size) };
@@ -249,7 +249,7 @@ impl SftpWin {
                     }
                 }
             });
-            ui.label(RichText::new(&self.status).color(theme::MUTE).size(12.5));
+            ui.label(RichText::new(&self.status).color(theme::mute()).size(12.5));
             if let Some(i) = open_idx {
                 if let Some(e) = self.entries.get(i).cloned() {
                     if e.is_dir {
@@ -454,7 +454,7 @@ impl SftpWin {
                     if let (Some(c), Ok(port)) = (self.client.clone(), form.port.trim().parse::<u16>()) {
                         self.status = format!("Connecting to {} ...", form.host);
                         let tx = self.tx.clone();
-                        let spec = HopSpec { host: form.host.trim().into(), port, username: form.user.trim().into(), password: form.password };
+                        let spec = HopSpec { host: form.host.trim().into(), port, username: form.user.trim().into(), password: form.password, identity: String::new() };
                         std::thread::spawn(move || {
                             let res = c.lock().add_hop(spec);
                             match res {
@@ -518,7 +518,7 @@ impl Extras {
 
     fn spec_for(session: &Session) -> Option<HopSpec> {
         match session.spec.lock().clone() {
-            Some(ConnSpec::Ssh { host, username, password, port, .. }) if session.conn_kind() == "SSH" => Some(HopSpec { host, port, username, password }),
+            Some(ConnSpec::Ssh { host, username, password, port, identity, .. }) if session.conn_kind() == "SSH" => Some(HopSpec { host, port, username, password, identity }),
             _ => None,
         }
     }
@@ -680,12 +680,12 @@ impl super::app::App {
             egui::ScrollArea::vertical().max_height(ui.available_height() - 50.0).auto_shrink([false, false]).show(ui, |ui| {
                 if count == 0 {
                     ui.add_space(20.0);
-                    ui.centered_and_justified(|ui| ui.label(RichText::new("[ Suite is empty. Click 'Add Script Files' below. ]").color(theme::MUTE)));
+                    ui.centered_and_justified(|ui| ui.label(RichText::new("[ Suite is empty. Click 'Add Script Files' below. ]").color(theme::mute())));
                 }
                 let mut items = suite.items.lock();
                 let n = items.len();
                 for (idx, item) in items.iter_mut().enumerate() {
-                    egui::Frame::new().fill(theme::BG2).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+                    egui::Frame::new().fill(theme::bg2()).stroke(egui::Stroke::new(1.0, theme::line())).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}.", idx + 1)).strong());
                             ui.label(RichText::new(item.name()).monospace()).on_hover_text(item.path.display().to_string());
@@ -704,11 +704,11 @@ impl super::app::App {
                                 }
                                 let st = item.status.split('(').next().unwrap_or("").trim().to_string();
                                 let color = match st.as_str() {
-                                    "Pending" => theme::MUTE,
+                                    "Pending" => theme::mute(),
                                     "Running" => egui::Color32::from_rgb(0xff, 0xd5, 0x4f),
-                                    "Passed" => theme::TERM_ACCENT,
+                                    "Passed" => theme::term_accent(),
                                     s if s.starts_with("GATE") => egui::Color32::from_rgb(0xff, 0x57, 0x22),
-                                    _ => theme::DIM,
+                                    _ => theme::dim(),
                                 };
                                 ui.add_sized([120.0, 20.0], egui::Label::new(RichText::new(&item.status).color(color)));
                                 ui.label("s");
@@ -797,14 +797,14 @@ impl super::app::App {
             names.sort();
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 if names.is_empty() {
-                    ui.label(RichText::new("No saved profiles yet.").color(theme::MUTE));
+                    ui.label(RichText::new("No saved profiles yet.").color(theme::mute()));
                 }
                 for n in &names {
                     let p = &store.profiles[n];
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(n).strong());
                         let who = if ssh { format!("{}@{}:{}", p["username"].as_str().unwrap_or(""), p["host"].as_str().unwrap_or(""), p["port"].as_u64().unwrap_or(22)) } else { format!("{}:{}", p["host"].as_str().unwrap_or(""), p["port"].as_u64().unwrap_or(23)) };
-                        ui.label(RichText::new(who).color(theme::DIM));
+                        ui.label(RichText::new(who).color(theme::dim()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(theme::danger_button("Delete")).clicked() {
                                 delete = Some((ssh, n.clone()));

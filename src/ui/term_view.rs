@@ -59,13 +59,17 @@ pub fn idx_color(i: u8) -> Color32 {
 fn resolve(c: vt100::Color, default: Color32, bold: bool) -> Color32 {
     match c {
         vt100::Color::Default => default,
-        vt100::Color::Idx(i) => idx_color(if bold && i < 8 { i + 8 } else { i }),
+        vt100::Color::Idx(i) => {
+            let c = idx_color(if bold && i < 8 { i + 8 } else { i });
+            // the 16 basic colours are tuned for dark paper: darken them on a pale background
+            if i < 16 && theme::pale_paper() { theme::darker(c) } else { c }
+        }
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     }
 }
 
 pub fn font() -> FontId {
-    FontId::monospace(14.5)
+    theme::terminal_font()
 }
 
 pub fn cell_size(ui: &egui::Ui) -> Vec2 {
@@ -114,7 +118,7 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
     let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::TERM_BG);
+    painter.rect_filled(rect, 0.0, theme::term_bg());
 
     let cell = cell_size(ui);
     tui.cell = cell;
@@ -228,13 +232,13 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
                 continue;
             }
             let bold = cellp.bold();
-            let mut fg = resolve(cellp.fgcolor(), theme::TERM_FG, bold);
-            let mut bg = resolve(cellp.bgcolor(), theme::TERM_BG, false);
+            let mut fg = resolve(cellp.fgcolor(), theme::term_fg(), bold);
+            let mut bg = resolve(cellp.bgcolor(), theme::term_bg(), false);
             if cellp.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
                 if cellp.bgcolor() == vt100::Color::Default && cellp.fgcolor() == vt100::Color::Default {
-                    bg = theme::TERM_FG;
-                    fg = theme::TERM_BG;
+                    bg = theme::term_fg();
+                    fg = theme::term_bg();
                 }
             }
             if cellp.dim() {
@@ -245,11 +249,14 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
                 if let Some(sp) = spans.iter().find(|s| (c as usize) >= s.0 && (c as usize) < s.1) {
                     let (rgb, _b, ul) = highlight::format(sp.2);
                     fg = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    if theme::pale_paper() {
+                        fg = theme::darker(fg);
+                    }
                     underline |= ul;
                 }
             }
             let w = if cellp.is_wide() { 2.0 } else { 1.0 };
-            if bg != theme::TERM_BG {
+            if bg != theme::term_bg() {
                 let x = tui.origin.x + c as f32 * cell.x;
                 painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell.x * w, cell.y)), 0.0, bg);
             }
@@ -289,16 +296,34 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
         let (cr, cc) = t.parser.screen().cursor_position();
         if cr < t_rows && cc < t_cols {
             let pos = Pos2::new(tui.origin.x + cc as f32 * cell.x, tui.origin.y + cr as f32 * cell.y);
-            let r = Rect::from_min_size(pos, cell);
+            let wide = t.parser.screen().cell(cr, cc).map(|c| c.is_wide()).unwrap_or(false);
+            let r = Rect::from_min_size(pos, Vec2::new(cell.x * if wide { 2.0 } else { 1.0 }, cell.y));
+            let pale = theme::pale_paper();
             if response.has_focus() {
-                painter.rect_filled(r, 1.0, theme::TERM_ACCENT.gamma_multiply(0.85));
-                if let Some(ch) = t.parser.screen().cell(cr, cc) {
-                    if ch.has_contents() && ch.contents() != " " {
-                        painter.text(pos, Align2::LEFT_TOP, ch.contents(), font(), theme::TERM_BG);
+                // white cursor that blinks every 500 ms; Block or Line (View > Appearance)
+                let time = ui.input(|i| i.time);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500 - ((time * 1000.0) as u64 % 500)));
+                if cursor_visible(time) {
+                    if theme::cursor_is_line() {
+                        let bar = Rect::from_min_size(pos, Vec2::new(3.0, cell.y));
+                        painter.rect_filled(bar, 0.0, Color32::WHITE);
+                        if pale {
+                            painter.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_rgb(0x40, 0x48, 0x54)), egui::StrokeKind::Inside);
+                        }
+                    } else {
+                        painter.rect_filled(r, 0.0, Color32::WHITE);
+                        if pale {
+                            painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_rgb(0x40, 0x48, 0x54)), egui::StrokeKind::Inside);
+                        }
+                        if let Some(ch) = t.parser.screen().cell(cr, cc) {
+                            if ch.has_contents() && ch.contents() != " " {
+                                painter.text(pos, Align2::LEFT_TOP, ch.contents(), font(), Color32::from_rgb(0x11, 0x11, 0x11));
+                            }
+                        }
                     }
                 }
             } else {
-                painter.rect_stroke(r, 1.0, Stroke::new(1.0, theme::TERM_ACCENT), egui::StrokeKind::Inside);
+                painter.rect_stroke(r, 1.0, Stroke::new(1.0, theme::term_fg().gamma_multiply(0.7)), egui::StrokeKind::Inside);
             }
         }
     }
@@ -307,12 +332,17 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
 
     if scroll > 0 {
         let tag = format!("\u{2191} scrolled back {scroll} lines - press any key to return");
-        let g = painter.layout_no_wrap(tag, FontId::proportional(12.0), theme::WARN);
+        let g = painter.layout_no_wrap(tag, FontId::proportional(12.0), theme::warn());
         let r = Rect::from_min_size(Pos2::new(rect.right() - g.size().x - 20.0, rect.top() + 6.0), g.size() + Vec2::new(12.0, 6.0));
-        painter.rect_filled(r, 6.0, theme::BG2);
-        painter.galley(r.min + Vec2::new(6.0, 3.0), g, theme::WARN);
+        painter.rect_filled(r, 6.0, theme::bg2());
+        painter.galley(r.min + Vec2::new(6.0, 3.0), g, theme::warn());
     }
     TermResponse { response, rect }
+}
+
+/// Blink phase: shown for 500 ms, hidden for 500 ms.
+pub fn cursor_visible(time: f64) -> bool {
+    ((time * 2.0).floor() as i64) % 2 == 0
 }
 
 fn word_at(session: &Session, row: u16, col: u16) -> Option<((u16, u16), (u16, u16))> {
@@ -338,4 +368,27 @@ fn word_at(session: &Session, row: u16, col: u16) -> Option<((u16, u16), (u16, u
     };
     t.parser.screen_mut().set_scrollback(0);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_blinks_every_half_second() {
+        assert!(cursor_visible(0.0) && cursor_visible(0.49));
+        assert!(!cursor_visible(0.5) && !cursor_visible(0.99));
+        assert!(cursor_visible(1.0));
+    }
+
+    #[test]
+    fn basic_colors_are_darkened_on_pale_paper() {
+        theme::set_terminal_style(14, false, false, None, theme::parse_hex("#ffffff"));
+        let c = resolve(vt100::Color::Idx(2), Color32::BLACK, false);
+        assert_eq!(c, theme::darker(idx_color(2)));
+        // 256-colour and true-colour values are used as given
+        assert_eq!(resolve(vt100::Color::Idx(100), Color32::BLACK, false), idx_color(100));
+        theme::set_terminal_style(14, false, false, None, None);
+        assert_eq!(resolve(vt100::Color::Idx(2), Color32::BLACK, false), idx_color(2));
+    }
 }

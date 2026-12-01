@@ -1,6 +1,6 @@
 """Tiny SSH server for the Rust end-to-end tests (needs paramiko).
 
-Usage: python ssh_server.py PORT ROOT_DIR
+Usage: python ssh_server.py PORT ROOT_DIR [AUTHORIZED_PUBLIC_KEY_FILE]
 Login tester / secret. Offers an echo shell, SFTP rooted at ROOT_DIR and direct-tcpip (jump hops).
 """
 import os
@@ -15,6 +15,11 @@ from paramiko.common import AUTH_FAILED, AUTH_SUCCESSFUL, OPEN_SUCCEEDED, OPEN_F
 PORT = int(sys.argv[1])
 ROOT = os.path.abspath(sys.argv[2])
 HOST_KEY = paramiko.RSAKey.generate(2048)
+# optional: one OpenSSH public key line ("ssh-ed25519 AAAA... comment") that may log in as tester
+AUTHORIZED = None
+if len(sys.argv) > 3:
+    parts = open(sys.argv[3]).read().split()
+    AUTHORIZED = (parts[0], parts[1])
 
 
 class Handle(SFTPHandle):
@@ -115,13 +120,19 @@ class Server(ServerInterface):
     def check_auth_password(self, user, password):
         return AUTH_SUCCESSFUL if (user, password) == ("tester", "secret") else AUTH_FAILED
 
+    def check_auth_publickey(self, user, key):
+        if AUTHORIZED and user == "tester" and (key.get_name(), key.get_base64()) == AUTHORIZED:
+            return AUTH_SUCCESSFUL
+        return AUTH_FAILED
+
     def get_allowed_auths(self, username):
-        return "password"
+        return "password,publickey"
 
     def check_channel_request(self, kind, chanid):
         return OPEN_SUCCEEDED
 
-    def check_channel_pty_request(self, *a):
+    def check_channel_pty_request(self, channel, term, *a):
+        channel.mmte_term = term.decode() if isinstance(term, bytes) else term
         return True
 
     def check_channel_window_change_request(self, *a):
@@ -155,6 +166,8 @@ def shell(ch):
                     ch.send(b"logout\r\n")
                     ch.close()
                     return
+                elif cmd == "echo $TERM":
+                    ch.send((getattr(ch, "mmte_term", "?") + "\r\n").encode())
                 elif cmd.startswith("echo "):
                     ch.send(cmd[5:].encode() + b"\r\n")
                 elif cmd == "pwd":
