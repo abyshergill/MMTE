@@ -13,10 +13,11 @@ from time import monotonic as time_monotonic
 from pathlib import Path
 
 from PyQt6.QtCore import QSize, Qt, QTimer, QUrl
-from PyQt6.QtGui import QActionGroup, QDesktopServices, QFont, QFontMetricsF, QIcon
+from PyQt6.QtGui import QActionGroup, QDesktopServices, QColor, QFont, QFontDatabase, QFontMetricsF, QIcon
 from PyQt6.QtWidgets import (
     QInputDialog,
     QApplication,
+    QColorDialog,
     QDialog,
     QDockWidget,
     QFileDialog,
@@ -39,14 +40,14 @@ from PyQt6.QtWidgets import (
 
 from core.app_settings import AppSettings
 from core.config import APP_NAME, CONFIG_DIR, LOG_DIR, PROFILES_FILE, TELNET_PROFILES_FILE
-from core.connections import BaseConnection, SSHConnection, SerialConnection, TelnetConnection
+from core.connections import BaseConnection, RawConnection, SSHConnection, SerialConnection, TelnetConnection
 from core.models import ScriptStopped, TerminalSession
 from core.profile_store import ProfileStore
 from core.script_engine import TeraTermMacroRunner, execute_python_script_sync
 from core.plugins import PluginManager, USER_PLUGIN_DIR
 from core.macro_recorder import MacroRecorder, extract_command, extract_prompt, is_secret_prompt, parse_editor_command
 from core.sftp_hops import get_active_sftp, get_hops
-from core.theme import TERMINAL_BG
+from core.theme import terminal_colors
 from gui import icons
 from gui.close_button import CloseButton
 from gui.daw_manager import MultiScriptDialog
@@ -57,8 +58,9 @@ from gui.rag_dialog import RAGManagementDialog
 from gui.macro_dialog import MacroRecordDialog
 from gui.session_label import InlineRenameEdit, _SessionLabel
 from gui.sftp_dialog import SFTPBrowserDialog
+from gui.bracket_keys import bracket_control
 from gui.terminal_widget import TerminalWidget
-from gui.ui_style import APP_STYLESHEET
+from core.qt_theme import apply_selected_theme
 
 from gui.ai_assistant_panel import AIAssistantPanel
 
@@ -197,6 +199,7 @@ class TerminalApp(QMainWindow):
         conn_menu.addAction("SSH...", self.connect_ssh_dialog)
         conn_menu.addAction("Telnet...", self.connect_telnet_dialog)
         conn_menu.addAction("Serial...", self.connect_serial_dialog)
+        conn_menu.addAction("Raw TCP...", self.connect_raw)
         conn_menu.addSeparator()
         conn_menu.addAction("Disconnect", self.disconnect_current)
 
@@ -208,6 +211,32 @@ class TerminalApp(QMainWindow):
         self.stop_script_btn.setEnabled(False)
         script_menu.addSeparator()
         script_menu.addAction("Multi-Script Suite...", self.open_playlist_dialog)
+
+        view_menu = menubar.addMenu("&View")
+        appearance = view_menu.addMenu("Appearance")
+        appearance.addAction("Terminal typeface...", self.choose_terminal_font)
+        appearance.addAction("Terminal font size...", self.choose_terminal_size)
+        for key in ("foreground", "background"):
+            appearance.addAction("Terminal " + key + "...", lambda checked=False, k=key: self.choose_terminal_color(k))
+        shape_menu = appearance.addMenu("Cursor shape")
+        shapes = QActionGroup(shape_menu)
+        shapes.setExclusive(True)
+        for shape in ("block", "line"):
+            action = shape_menu.addAction(shape.title())
+            action.setCheckable(True)
+            shapes.addAction(action)
+            action.setChecked(shape == self.settings.get("cursor_shape", "block"))
+            action.triggered.connect(lambda checked, value=shape: self.preference("cursor_shape", value))
+        self.highlight_action = view_menu.addAction("Terminal Syntax Highlighting", self.toggle_syntax_highlighting)
+        self.highlight_action.setCheckable(True)
+        self.highlight_action.setChecked(bool(self.settings.get("syntax_highlighting", True)))
+        self.intercept_action = view_menu.addAction(
+            "Open vi / vim / nano in Built-in Editor", self.toggle_editor_interception
+        )
+        self.intercept_action.setCheckable(True)
+        self.intercept_action.setChecked(bool(self.settings.get("intercept_editors", False)))
+        toggle_sidebar_action = view_menu.addAction("Show/Hide Sidebar", self.toggle_sidebar)
+        toggle_sidebar_action.setShortcut("Ctrl+B")
 
         util_menu = menubar.addMenu("&Utility")
         util_menu.addAction("Files (SFTP Browser)...", self.open_sftp_dialog)
@@ -232,23 +261,12 @@ class TerminalApp(QMainWindow):
             self.macro_format_actions[key] = action
         util_menu.addSeparator()
         util_menu.addAction("Clear Terminal", self.clear_terminal)
-        self.highlight_action = util_menu.addAction("Terminal Syntax Highlighting", self.toggle_syntax_highlighting)
-        self.highlight_action.setCheckable(True)
-        self.highlight_action.setChecked(bool(self.settings.get("syntax_highlighting", True)))
-        self.intercept_action = util_menu.addAction(
-            "Open vi / vim / nano in Built-in Editor", self.toggle_editor_interception
-        )
-        self.intercept_action.setCheckable(True)
-        self.intercept_action.setChecked(bool(self.settings.get("intercept_editors", True)))
         util_menu.addSeparator()
         self.start_logging_action = util_menu.addAction("Start Logging...", self.start_logging)
         self.pause_logging_action = util_menu.addAction("\u23f8 Pause Logging", self.toggle_pause_logging)
         self.stop_logging_action = util_menu.addAction("\u23f9 Stop Logging", self.stop_logging)
         self.pause_logging_action.setEnabled(False)
         self.stop_logging_action.setEnabled(False)
-        util_menu.addSeparator()
-        toggle_sidebar_action = util_menu.addAction("Show/Hide Sidebar", self.toggle_sidebar)
-        toggle_sidebar_action.setShortcut("Ctrl+B")
 
         # Single initialization for AI Assistant Dock Panel
         try:
@@ -278,7 +296,7 @@ class TerminalApp(QMainWindow):
         help_menu.addAction("Developer Info / About...", self._show_about)
 
     def _build_ui(self):
-        self.setStyleSheet(APP_STYLESHEET)
+        self.apply_appearance()
         self._build_menu_bar()
 
         central = QWidget()
@@ -341,7 +359,7 @@ class TerminalApp(QMainWindow):
         grid.addWidget(self.sidebar, 0, 0, 2, 1)
 
         self.content = QFrame()
-        self.content.setStyleSheet(f"background-color: {TERMINAL_BG};")
+        self.content.setObjectName("TerminalContent")
         content_layout = QVBoxLayout(self.content)
         content_layout.setContentsMargins(12, 8, 12, 4)
 
@@ -370,6 +388,15 @@ class TerminalApp(QMainWindow):
         self.script_status_label = QLabel("")
         self.script_status_label.setStyleSheet("color: #d99a2b; font-weight: bold; padding: 2px 8px;")
         header_row.addWidget(self.script_status_label)
+        self.theme_icon = QToolButton()
+        self.theme_icon.setObjectName("ThemeIcon")
+        self.theme_icon.setAutoRaise(True)
+        self.theme_icon.setFixedSize(28, 28)
+        self.theme_icon.setIconSize(QSize(16, 16))
+        self.theme_icon.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_icon.clicked.connect(lambda: self.preference("light_mode", not self.settings.get("light_mode", False)))
+        self._refresh_theme_icon()
+        header_row.addWidget(self.theme_icon)
         content_layout.addLayout(header_row)
 
         self.tab_bar = QTabBar()
@@ -486,6 +513,7 @@ class TerminalApp(QMainWindow):
         frame_layout = QVBoxLayout(frame)
         frame_layout.setContentsMargins(10, 10, 10, 10)
         terminal = TerminalWidget(self)
+        self.style_terminal(terminal)
         frame_layout.addWidget(terminal)
 
         session = TerminalSession(app=self, name=t_name, frame=frame, terminal=terminal)
@@ -568,9 +596,11 @@ class TerminalApp(QMainWindow):
         # down to 7 made every row longer than the view, so text ran past the right edge.
         fm = QFontMetricsF(text_widget.font())
         char_width = max(fm.horizontalAdvance("0" * 100) / 100.0, 1.0)
-        line_height = max(fm.lineSpacing(), 1.0)
+        block = text_widget.document().firstBlock()
+        measured = text_widget.document().documentLayout().blockBoundingRect(block).height()
+        line_height = max(measured, fm.height(), 1.0)
 
-        padding_px = 14
+        padding_px = 2 * text_widget.document().documentMargin()
         widget_width = max(text_widget.viewport().width() - padding_px, char_width)
         widget_height = max(text_widget.viewport().height() - padding_px, line_height)
 
@@ -609,25 +639,25 @@ class TerminalApp(QMainWindow):
         ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
         shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
 
-        telnet_escape = (
-            event.text() == "\x1d"
-            or (ctrl and event.key() in (Qt.Key.Key_BracketRight, Qt.Key.Key_BracketLeft, Qt.Key.Key_5))
-            or (ctrl and event.nativeVirtualKey() in (0xDB, 0xDD))
-        )
-
-        connection_label = str(getattr(session.connection, "label", "")).lower()
-        if telnet_escape and connection_label == "telnet":
-            session.close()
-            session.append("\r\n[Telnet session disconnected via Ctrl + ] escape sequence]\r\n")
-            session.render()
-            self.refresh_session_list()
+        control = bracket_control(event)
+        if control is not None and session.connection:
+            if control == "\x1d" and getattr(session.connection, "label", "") == "Telnet":
+                session.close()
+                session.append("\r\nTelnet disconnected (Ctrl+]).\r\n")
+                session.render()
+                self.refresh_session_list()
+            else:
+                # A nested telnet client (e.g. over SSH) owns its own escape prompt.
+                session.typed_line_dirty = True
+                session.send(control)
             return True
 
         text = event.text()
         letter = chr(key).lower() if Qt.Key.Key_A <= key <= Qt.Key.Key_Z else None
 
         non_scroll_keys = {Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_Meta}
-        if session.scroll_offset and key not in non_scroll_keys:
+        browsing = shift and key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown)
+        if session.scroll_offset and key not in non_scroll_keys and not browsing:
             session.scroll_offset = 0
             session.render()
 
@@ -664,23 +694,22 @@ class TerminalApp(QMainWindow):
 
             if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
                 session.typed_line_dirty = True
+            prefix = "\x1bO" if (1 << 5) in session.screen.mode else "\x1b["
             if key == Qt.Key.Key_Left:
-                session.send("\x1b[D")
+                session.send(prefix + "D")
                 return True
             if key == Qt.Key.Key_Right:
-                session.send("\x1b[C")
+                session.send(prefix + "C")
                 return True
             if key == Qt.Key.Key_Up:
-                session.send("\x1b[A")
+                session.send(prefix + "A")
                 return True
             if key == Qt.Key.Key_Down:
-                session.send("\x1b[B")
+                session.send(prefix + "B")
                 return True
 
             if key == Qt.Key.Key_Backspace:
-                cursor = session.screen.cursor
-                if session.prompt_row == cursor.y and cursor.x <= session.prompt_col:
-                    return True
+                # Remote line discipline owns editing, including wrapped history and editors.
                 session.typed_line = session.typed_line[:-1]
                 session.send("\x7f")
                 return True
@@ -864,6 +893,76 @@ class TerminalApp(QMainWindow):
             base += f"  \u00b7  Scrollback ({s.scroll_offset} lines back)"
         return base
 
+    def connect_raw(self):
+        profiles = self.settings.get("raw_profiles", {})
+        name, ok = QInputDialog.getItem(self, "Raw TCP (unencrypted)", "Saved profile or new name:", sorted(profiles), 0, True)
+        if not ok or not name.strip():
+            return
+        prev = profiles.get(name, {})
+        host, ok = QInputDialog.getText(self, "Raw TCP", "Host:", text=prev.get("host", ""))
+        if not ok or not host.strip():
+            return
+        port, ok = QInputDialog.getInt(self, "Raw TCP", "Port:", prev.get("port", 23), 1, 65535)
+        if not ok:
+            return
+        self.settings.set("raw_profiles", {**profiles, name: {"host": host.strip(), "port": port}})
+        self.connect_session(self.current_session() or self.new_terminal(), RawConnection(host.strip(), port), f"Raw TCP {host}:{port}")
+
+    def style_terminal(self, widget):
+        font = widget.font()
+        family = self.settings.get("terminal_family")
+        if family and family in QFontDatabase.families():
+            font.setFamily(family)
+        font.setPointSize(int(self.settings.get("terminal_points", 14)))
+        widget.setFont(font)
+        fg, bg = terminal_colors(self.settings)
+        widget.setStyleSheet(f"QPlainTextEdit#TerminalView {{ background:{bg}; color:{fg}; }}")
+
+    def _refresh_theme_icon(self):
+        light = self.settings.get("light_mode", False)
+        action = "Switch to dark mode" if light else "Switch to light mode"
+        self.theme_icon.setIcon(icons.theme_icon(light))
+        self.theme_icon.setToolTip(action)
+        self.theme_icon.setAccessibleName(action)
+
+    def apply_appearance(self):
+        light = bool(self.settings.get("light_mode", False))
+        app = QApplication.instance()
+        apply_selected_theme(app, light)
+        if hasattr(self, "theme_icon"):
+            self._refresh_theme_icon()
+        for session in self.sessions:
+            self.style_terminal(session.terminal)
+            session._formats_ready = False
+            self._apply_resize(session)
+            session.render()
+
+    def preference(self, key, value):
+        self.settings.set(key, value)
+        self.apply_appearance()
+
+    def choose_terminal_font(self):
+        families = sorted(f for f in QFontDatabase.families() if QFontDatabase.isFixedPitch(f))
+        if not families:
+            return
+        value = self.settings.get("terminal_family")
+        selected, ok = QInputDialog.getItem(self, "Terminal", "Fixed-width font:", families,
+                                            families.index(value) if value in families else 0, False)
+        if ok:
+            self.preference("terminal_family", selected)
+
+    def choose_terminal_size(self):
+        size, ok = QInputDialog.getInt(self, "Terminal", "Font size (points):", self.settings.get("terminal_points", 14), 6, 48)
+        if ok:
+            self.preference("terminal_points", size)
+
+    def choose_terminal_color(self, key):
+        fg, bg = terminal_colors(self.settings)
+        value = bg if key == "background" else fg
+        color = QColorDialog.getColor(QColor(value), self, "Terminal " + key)
+        if color.isValid():
+            self.preference(key, color.name())
+
     def connect_ssh_dialog(self, *_signal_args, profile: str | None = None):
         s = self.current_session() or self.new_terminal()
         d = SSHDialog(self, profile=profile)
@@ -872,12 +971,13 @@ class TerminalApp(QMainWindow):
         if d.result["save"]:
             pn = d.result["profile_name"] or f"{d.result['username']}@{d.result['host']}:{d.result['port']}"
             self.profile_store.upsert(
-                pn, {"host": d.result["host"], "username": d.result["username"], "port": d.result["port"]}
+                pn, {k: d.result[k] for k in ("host", "username", "port", "identity", "gss", "term") if k in d.result}
             )
         conn = SSHConnection(
             host=d.result["host"],
             username=d.result["username"],
             password=d.result["password"],
+            identity=d.result.get("identity"), gss=d.result.get("gss", False), term=d.result.get("term", "xterm"),
             port=d.result["port"],
             look_for_keys=not bool(d.result["password"]),
             allow_agent=not bool(d.result["password"]),
@@ -927,7 +1027,7 @@ class TerminalApp(QMainWindow):
                 # let keystrokes typed during the handshake hit a half-open channel,
                 # raise, and tear the brand-new connection down.
                 s.connection = conn
-                s.remote_size = (s.cols, s.rows) if getattr(conn, "label", "") == "SSH" else None
+                s.remote_size = conn.initial_size if getattr(conn, "label", "") == "SSH" else None
                 s.connected_label = label
                 s.connection_lost_notified = False
                 s.incoming.put(f"\r\n[Active: {label}]\r\n")
@@ -1347,7 +1447,7 @@ class TerminalApp(QMainWindow):
             command = extract_command(screen_line)
         session.typed_line, session.typed_line_dirty = "", False
 
-        if not secret and command and self.settings.get("intercept_editors", True):
+        if not secret and command and self.settings.get("intercept_editors", False):
             parsed = parse_editor_command(command)
             if parsed and session.connection is not None and getattr(session.connection, "label", "") == "SSH":
                 if session.recorder is not None:

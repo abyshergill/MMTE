@@ -44,7 +44,7 @@ Network SREs and hardware developers are constantly forced to choose between **w
 * **No terminal needs to be open first.** With AUTO-RUN on, the AI opens a tab if none exists. If no tab is connected, it asks you to connect one instead of dropping the command.
 * **Run in Terminal picker.** One dialog to review or edit commands, tick the target terminals, connect a tab or open a new one, and send.
 * **Multi-terminal sending.** Commands can go to the current tab, a named tab, several tabs or all connected tabs, and the real output is passed back to the AI.
-* **Always-dark professional UI.** The app no longer follows the system theme. It uses a single dark palette, a token-based stylesheet and consistent buttons, tabs, dialogs and menus.
+* **Light or dark interface.** Use the small sun/moon icon in the header to switch themes. Terminal defaults: Consolas 14 pt (monospace fallback), white blinking block cursor. Choose Block or Line under View > Appearance > Cursor shape; both blink. The choice is applied immediately and restored on the next launch. Explicit terminal color overrides are preserved.
 * **Redesigned close buttons.** Terminal tabs and the sidebar use a crisp drawn "x" that is muted at rest and turns red on hover.
 * **Many LLM providers.** OpenAI, Anthropic, Gemini, Groq, Mistral, DeepSeek, xAI, OpenRouter, Together AI, Ollama, LM Studio and local GGUF files.
 
@@ -69,7 +69,7 @@ Open it from **Utility → Text Editor**, by double-clicking a file in the SFTP 
 * Syntax colouring for Python, Bash, YAML, JSON, INI, XML, Tera Term macros, logs and more. The language is picked from the file name or shebang, and you can change it from the **Language** menu.
 * **Ctrl+F** find, **Ctrl+H** replace (match case, whole word, regex), **Ctrl+G** go to line, **Ctrl+D** duplicate line, **Ctrl+/** toggle comment.
 * Line endings (LF / CR LF) and encoding are kept when saving. Remote files are saved straight back over SFTP.
-* How the terminal hand-off works: the typed command is cleared from the remote prompt, the shell's working directory is read so relative paths work, and the file opens in the editor. A file that does not exist yet opens empty and is created when you save. If the file cannot be opened (for example no read permission), you are asked whether to run the command in the terminal instead. Turn this off with **Utility → Open vi / vim / nano in Built-in Editor**. Telnet and serial terminals are never intercepted.
+* How the terminal hand-off works: the typed command is cleared from the remote prompt, the shell's working directory is read so relative paths work, and the file opens in the editor. A file that does not exist yet opens empty and is created when you save. If the file cannot be opened (for example no read permission), you are asked whether to run the command in the terminal instead. Turn this off with **View → Open vi / vim / nano in Built-in Editor**. Telnet and serial terminals are never intercepted.
 
 ### ⏺️ Macro Recorder
 1. **Utility → Record Actions | Macro...**, pick the terminal and click **Record Macro**.
@@ -247,7 +247,7 @@ Runtime dependencies include `PyQt6`, `paramiko`, `pyserial`, `pyte`, `Pygments`
 python main.py
 ```
 
-The application always starts in the dark theme, regardless of the operating-system setting.
+Dark is the first-launch default. MMTE remembers your last theme. SSH, Telnet, raw TCP, serial and the SFTP browser run inside MMTE; no separate terminal client is required.
 
 ### 4. First AI session
 
@@ -347,3 +347,5 @@ Distributed under the **BSD 3-Clause License**. See `LICENSE.txt` for more infor
 **Project Architect:** DevOps Suite Development Team
 
 *Found a bug or need an enterprise protocol scraper added?* **[Open an issue or reach out to the creator ↗](https://github.com/abyshergill/MMTE)**
+
+**Leave Telnet:** With the terminal focused, press `Ctrl+]` (right bracket) to disconnect a direct Telnet tab. If you started a Telnet client inside SSH, the same shortcut reaches that client; at `telnet>` enter `quit` to return to the SSH shell. `Ctrl+[` sends Escape, not disconnect.

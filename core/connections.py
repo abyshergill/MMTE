@@ -5,6 +5,7 @@ import queue
 import socket
 import threading
 import time
+import inspect
 import paramiko
 import serial
 
@@ -104,15 +105,25 @@ class BaseConnection:
     def resize(self, cols: int, rows: int) -> None:
         pass
 
+def ssh_gss_supported():
+    """Whether this client API accepts the complete non-delegating GSS configuration."""
+    return {"gss_auth", "gss_deleg_creds", "gss_trust_dns"} <= set(
+        inspect.signature(paramiko.SSHClient.connect).parameters
+    )
+
+
 class SSHConnection(BaseConnection):
     label = "SSH"
-    def __init__(self, host: str, username: str, password: str = "", port: int = 22, timeout: float = 15.0, look_for_keys: bool = True, allow_agent: bool = True):
+    def __init__(self, host: str, username: str, password: str = "", port: int = 22, timeout: float = 15.0, look_for_keys: bool = True, allow_agent: bool = True, *, identity=None, gss=False, term="xterm"):
         self.host = host
         self.username = username
         self.password = password
         self.port = int(port or 22)
         self.timeout = timeout
         self.look_for_keys = look_for_keys
+        self.identity = os.path.expanduser(identity) if identity else None
+        self.gss = gss
+        self.term = term
         self.allow_agent = allow_agent
         self.client: paramiko.SSHClient | None = None
         self.channel: paramiko.Channel | None = None
@@ -129,14 +140,25 @@ class SSHConnection(BaseConnection):
 
     def start(self, incoming: queue.Queue[str]) -> None:
         self.client = paramiko.SSHClient()
-        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self.client.load_system_host_keys()
+        self.client.set_missing_host_key_policy(paramiko.RejectPolicy())
         incoming.put(f"\r\n[SSH connecting to {self.host}:{self.port} as {self.username}]\r\n")
         try:
-            self.client.connect(hostname=self.host, port=self.port, username=self.username or None, password=self.password or None, timeout=self.timeout, look_for_keys=self.look_for_keys, allow_agent=self.allow_agent)
+            options = {}
+            if self.gss:
+                if not ssh_gss_supported():
+                    raise RuntimeError("Kerberos is unavailable in this SSH client. To use a password or key, clear Kerberos in the SSH profile.")
+                options.update(gss_auth=True, gss_deleg_creds=False, gss_trust_dns=False)
+            self.client.connect(
+                hostname=self.host, port=self.port, username=self.username or None,
+                password=self.password or None, timeout=self.timeout,
+                look_for_keys=self.look_for_keys, allow_agent=self.allow_agent,
+                key_filename=self.identity, **options,
+            )
             cols, rows = self.initial_size
             # open the PTY at the size actually shown; a wrong size makes the shell wrap long
             # lines at the wrong column and full-screen editors draw rows that are not visible
-            self.channel = self.client.invoke_shell(term="xterm", width=max(cols, 20), height=max(rows, 5))
+            self.channel = self.client.invoke_shell(term=self.term, width=max(cols, 20), height=max(rows, 5))
         except BaseException:
             self.close()  # do not leak the half-open client/transport thread on failure
             raise
@@ -167,7 +189,7 @@ class SSHConnection(BaseConnection):
 
     def send(self, data: str) -> None:
         if not self.channel: raise RuntimeError("SSH channel is not active")
-        self.channel.send(data)
+        self.channel.sendall(data.encode("utf-8"))
 
     def close(self) -> None:
         self.stop_event.set()
@@ -259,7 +281,7 @@ class TelnetConnection(BaseConnection):
     def start(self, incoming: queue.Queue[str]) -> None:
         self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         self.sock.settimeout(0.2)
-        incoming.put(f"[Telnet connected to {self.host}:{self.port}]\n")
+        incoming.put(f"[{self.label} connected to {self.host}:{self.port}]\n")
         threading.Thread(target=self._read_loop, args=(incoming,), daemon=True).start()
 
     def _read_loop(self, incoming: queue.Queue[str]) -> None:
@@ -278,17 +300,37 @@ class TelnetConnection(BaseConnection):
                 if text: incoming.put(text)
             except socket.timeout: continue
             except Exception as exc:
-                if not self.stop_event.is_set(): incoming.put(f"\n[Telnet read error: {exc}]\n")
+                if not self.stop_event.is_set(): incoming.put(f"\r\n[{self.label} read error: {exc}]\n")
                 break
-        incoming.put("\n[Telnet session closed]\n")
+        incoming.put(f"\r\n[{self.label} session closed]\r\n")
 
     def send(self, data: str) -> None:
         if not self.sock: raise RuntimeError("Telnet socket is not active")
         with self._send_lock:
-            self.sock.sendall(TelnetProtocol.escape(data.encode()))
+            self.sock.sendall(self.protocol.escape(data.encode()))
 
     def close(self) -> None:
         self.stop_event.set()
         try:
             if self.sock: self.sock.close()
         except Exception: pass
+
+
+class RawProtocol:
+    naws_enabled = False
+
+    @staticmethod
+    def feed(data):
+        return data, b""
+
+    @staticmethod
+    def escape(data):
+        return data
+
+
+class RawConnection(TelnetConnection):
+    label = "Raw TCP"
+
+    def __init__(self, host, port):
+        super().__init__(host, port)
+        self.protocol = RawProtocol()

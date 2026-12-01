@@ -117,3 +117,23 @@ def pencil_icon(color: str | None = None, size: int = 16) -> QIcon:
 
 
 ICON_SIZE = QSize(16, 16)
+
+
+def theme_icon(light: bool, size: int = 16) -> QIcon:
+    """Show the destination: moon in light mode, sun in dark mode."""
+    pixmap, p, s = _canvas(size)
+    if light:
+        disk = QPainterPath()
+        disk.addEllipse(QRectF(.09*s, .09*s, .82*s, .82*s))
+        cut = QPainterPath()
+        cut.addEllipse(QRectF(.35*s, -.08*s, .78*s, .78*s))
+        p.fillPath(disk.subtracted(cut), QColor("#384878"))
+    else:
+        p.translate(s/2, s/2)
+        p.setPen(_pen("#ffd482", .085*s))
+        p.drawEllipse(QPointF(0, 0), .20*s, .20*s)
+        for _ in range(8):
+            p.drawLine(QPointF(0, -.33*s), QPointF(0, -.44*s))
+            p.rotate(45)
+    p.end()
+    return QIcon(pixmap)

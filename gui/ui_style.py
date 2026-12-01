@@ -1,4 +1,4 @@
-"""Application-wide dark stylesheet.
+"""Application-wide theme stylesheet.
 
 All colours come from ``TOKENS`` so the whole app (main window, docks, dialogs,
 message boxes, the AI panel) shares one look.  The stylesheet is applied to the
@@ -61,6 +61,9 @@ QToolTip {
     border: 1px solid @line2@; padding: 5px 8px; border-radius: 4px;
 }
 
+QToolButton#ThemeIcon { background: transparent; border: 0; padding: 2px; }
+QToolButton#ThemeIcon:hover, QToolButton#ThemeIcon:focus { background: @bg3@; border-radius: 4px; }
+
 /* --- Menus --- */
 QMenuBar {
     background-color: @bg1@; color: @text@; padding: 2px 8px;
@@ -79,6 +82,7 @@ QMenu::item:disabled { color: @mute@; }
 QMenu::separator { height: 1px; background: @line@; margin: 6px 8px; }
 
 /* --- Sidebar --- */
+QFrame#TerminalContent { background-color: @bg0@; }
 QFrame#Sidebar { background-color: @bg1@; border-right: 1px solid @line@; }
 QLabel#SidebarTitle { color: @dim@; letter-spacing: 1.5px; background: transparent; }
 QLabel#SidebarSubtitle {
@@ -296,3 +300,17 @@ def build_stylesheet(tokens: dict[str, str] | None = None) -> str:
 
 
 APP_STYLESHEET = build_stylesheet()
+
+LIGHT_TOKENS = dict(bg0='#f6f7fa', bg1='#ffffff', bg2='#f3f5f8', bg3='#e6ebf2',
+                    term_bg='#ffffff', term_fg='#182230', line='#ccd4df', line2='#a7b3c2', text='#182230', dim='#39495b',
+                    mute='#556778', accent='#394da8', accent_hi='#5064bd',
+                    accent_fg='#101b37', select='#c9d8ff', err='#a21e34')
+
+
+def theme_sheet(light):
+    if not light:
+        return APP_STYLESHEET
+    return build_stylesheet(LIGHT_TOKENS) + '''
+        QPushButton#AccentBtn, QPushButton#PrimaryBtn {background:#ccd7ff;color:#152446;}
+        QLabel#ModeBadge[mode="auto"] {color:#b9c9ff;}
+    '''

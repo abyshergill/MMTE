@@ -5,9 +5,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+from core.screen_pair import ScreenPair, qt_column
 import pyte
 from PyQt6.QtGui import QTextCharFormat, QColor, QFont, QTextCursor
-from core.theme import TERMINAL_BG, TERMINAL_FG, TERMINAL_ACCENT, PALETTE
+from core.theme import TERMINAL_BG, TERMINAL_FG, TERMINAL_ACCENT, PALETTE, terminal_colors
 from core.log_clean import LogCleaner
 from core.terminal_highlight import FORMATS as HIGHLIGHT_FORMATS, highlight_spans
 
@@ -73,7 +74,7 @@ class TerminalSession:
     typed_line_dirty: bool = False
 
     def __post_init__(self):
-        self.screen = pyte.HistoryScreen(self.cols, self.rows, history=5000, ratio=0.5)
+        self.screen = ScreenPair(self.cols, self.rows, lambda data: self.send(data) if self.connection else None)
         self.stream = pyte.Stream(self.screen)
         self._formats_ready = False
         self._format_cache: dict[str | None, QTextCharFormat] = {}
@@ -83,14 +84,7 @@ class TerminalSession:
 
     @property
     def alt_screen_active(self) -> bool:
-        """True while a full-screen program (vi, nano, less, htop) uses the alternate screen.
-
-        pyte stores private modes (``ESC[?1049h``) shifted left by 5 bits."""
-        try:
-            mode = self.screen.mode
-            return any(m in mode or (m << 5) in mode for m in (1049, 47, 1047))
-        except Exception:
-            return False
+        return self.screen.alternate
 
     def sync_remote_size(self) -> None:
         """Tell the remote side the size that is shown, unless it already knows it."""
@@ -170,28 +164,31 @@ class TerminalSession:
                 pass
 
     def _setup_formats(self) -> None:
+        settings = getattr(self.app, "settings", {})
+        fg, bg = terminal_colors(settings)
+        light_paper = QColor(bg).lightness() > 160
         default = QTextCharFormat()
-        default.setForeground(QColor(TERMINAL_FG))
+        default.setForeground(QColor(fg))
         self._format_cache[None] = default
 
         reverse = QTextCharFormat()
-        reverse.setForeground(QColor(TERMINAL_BG))
-        reverse.setBackground(QColor(TERMINAL_FG))
+        reverse.setForeground(QColor(bg))
+        reverse.setBackground(QColor(fg))
         self._format_cache["reverse"] = reverse
 
         bold = QTextCharFormat()
-        bold.setForeground(QColor(TERMINAL_FG))
+        bold.setForeground(QColor(fg))
         bold.setFontWeight(QFont.Weight.Bold)
         self._format_cache["bold"] = bold
 
         for name, color in PALETTE.items():
             fmt = QTextCharFormat()
-            fmt.setForeground(QColor(color))
+            fmt.setForeground(QColor(color).darker(190) if light_paper else QColor(color))
             self._format_cache[f"fg_{name}"] = fmt
 
         for name, (color, is_bold, underline) in HIGHLIGHT_FORMATS.items():
             fmt = QTextCharFormat()
-            fmt.setForeground(QColor(color))
+            fmt.setForeground(QColor(color).darker(190) if light_paper else QColor(color))
             if is_bold:
                 fmt.setFontWeight(QFont.Weight.Bold)
             if underline:
@@ -235,61 +232,68 @@ class TerminalSession:
             display_rows = [screen.buffer[y] for y in range(rows)]
 
         text_widget.setUpdatesEnabled(False)
-        cursor = text_widget.textCursor()
-        cursor.select(QTextCursor.SelectionType.Document)
-        cursor.removeSelectedText()
-        cursor.movePosition(QTextCursor.MoveOperation.Start)
-        default_fmt = self._format_cache[None]
+        try:
+            cursor = QTextCursor(text_widget.document())
+            cursor.beginEditBlock()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.removeSelectedText()
+            cursor.movePosition(QTextCursor.MoveOperation.Start)
+            default_fmt = self._format_cache[None]
 
-        highlight = self.highlight and not self.alt_screen_active
-        for row_idx, row in enumerate(display_rows):
-            run_text = ""
-            run_tag: str | None = None
-            first_run = True
-            overlay: list[str | None] | None = None
-            if highlight:
-                line = "".join(row[x].data or " " for x in range(cols))
-                spans = highlight_spans(line)
-                if spans:
-                    overlay = [None] * cols
-                    for start, end, hl_tag in spans:
-                        name = f"hl_{hl_tag}"
-                        for x in range(start, min(end, cols)):
-                            overlay[x] = name
-            for x in range(cols):
-                char = row[x]
-                if char.data == "":
-                    # right half of a wide (CJK / emoji) character: the glyph already covers it;
-                    # drawing a space here would push the rest of the row one column right
-                    continue
-                tag = self._tag_for_char(char)
-                if overlay is not None and overlay[x] is not None and (tag is None or tag == "bold"):
-                    tag = overlay[x]
-                ch = char.data or " "
-                if tag != run_tag:
-                    if run_text or not first_run:
-                        cursor.insertText(run_text, self._format_cache.get(run_tag, default_fmt))
-                    run_text = ch
-                    run_tag = tag
-                    first_run = False
-                else:
-                    run_text += ch
-            if run_text or first_run:
-                cursor.insertText(run_text, self._format_cache.get(run_tag, default_fmt))
-            if row_idx < len(display_rows) - 1:
-                cursor.insertText("\n", default_fmt)
+            highlight = self.highlight and not self.alt_screen_active
+            for row_idx, row in enumerate(display_rows):
+                run_text = ""
+                run_tag: str | None = None
+                first_run = True
+                overlay: list[str | None] | None = None
+                if highlight:
+                    line = "".join(row[x].data or " " for x in range(cols))
+                    spans = highlight_spans(line)
+                    if spans:
+                        overlay = [None] * cols
+                        for start, end, hl_tag in spans:
+                            name = f"hl_{hl_tag}"
+                            for x in range(start, min(end, cols)):
+                                overlay[x] = name
+                for x in range(cols):
+                    char = row[x]
+                    if char.data == "":
+                        # right half of a wide (CJK / emoji) character: the glyph already covers it;
+                        # drawing a space here would push the rest of the row one column right
+                        continue
+                    tag = self._tag_for_char(char)
+                    if overlay is not None and overlay[x] is not None and (tag is None or tag == "bold"):
+                        tag = overlay[x]
+                    ch = char.data or " "
+                    if tag != run_tag:
+                        if run_text or not first_run:
+                            cursor.insertText(run_text, self._format_cache.get(run_tag, default_fmt))
+                        run_text = ch
+                        run_tag = tag
+                        first_run = False
+                    else:
+                        run_text += ch
+                if run_text or first_run:
+                    cursor.insertText(run_text, self._format_cache.get(run_tag, default_fmt))
+                if row_idx < len(display_rows) - 1:
+                    cursor.insertText("\n", default_fmt)
 
-        if self.scroll_offset == 0:
-            doc = text_widget.document()
-            block_num = min(screen.cursor.y, max(doc.blockCount() - 1, 0))
-            block = doc.findBlockByNumber(block_num)
-            col = min(screen.cursor.x, max(cols - 1, 0))
-            pos = block.position() + min(col, max(block.length() - 1, 0))
-            cur2 = text_widget.textCursor()
-            cur2.setPosition(pos)
-            text_widget.setTextCursor(cur2)
-            text_widget.ensureCursorVisible()
-        text_widget.setUpdatesEnabled(True)
+            cursor.endEditBlock()
+            if self.scroll_offset == 0:
+                doc = text_widget.document()
+                block_num = min(screen.cursor.y, max(doc.blockCount() - 1, 0))
+                block = doc.findBlockByNumber(block_num)
+                col = min(screen.cursor.x, max(cols - 1, 0))
+                pos = block.position() + min(qt_column(screen.buffer[block_num], col), max(block.length() - 1, 0))
+                cur2 = text_widget.textCursor()
+                cur2.setPosition(pos)
+                text_widget.setTextCursor(cur2)
+                text_widget.set_terminal_cursor(block_num, pos - block.position(),
+                                                not screen.cursor.hidden)
+            else:
+                text_widget.set_terminal_cursor(0, 0, False)
+        finally:
+            text_widget.setUpdatesEnabled(True)
 
     def send(self, data: str) -> None:
         if not self.connection:

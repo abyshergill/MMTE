@@ -10,8 +10,12 @@ from core.config import CONFIG_DIR
 SETTINGS_FILE = CONFIG_DIR / "app_settings.json"
 
 DEFAULTS: dict[str, object] = {
+    "light_mode": False,
+    "cursor_shape": "block",
+    "terminal_family": "Consolas",
+    "terminal_points": 14,
     "syntax_highlighting": True,       # colourise plain terminal output
-    "intercept_editors": True,         # open vi / vim / nano in the built-in editor (SSH)
+    "intercept_editors": False,         # open vi / vim / nano in the built-in editor (SSH)
     "macro_format": "python",          # recorded macros are saved as "python" or Tera Term "ttl"
     "editor_word_wrap": False,
     "editor_font_size": 12,

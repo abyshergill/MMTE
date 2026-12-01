@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QFileDialog, QMessageBox, QPlainTextEdit
 )
 
+from core.connections import ssh_gss_supported
 from core.presets import TMPL_SSH_LOGIN, TMPL_PY_AUTO, TMPL_SERIAL_AT, TMPL_TTL_BATCH
 
 BAUD_RATES = ["300", "1200", "2400", "4800", "9600", "14400", "19200", "38400", "57600", "115200", "230400", "460800", "921600", "Custom"]
@@ -182,14 +183,22 @@ class SSHDialog(QDialog):
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.port = QLineEdit("22")
 
-        rows = [("Profile name", self.profile_name), ("Host/IP", self.host), ("Username", self.username), ("Password", self.password), ("Port", self.port)]
+        self.identity = QLineEdit()
+        self.identity.setPlaceholderText("Optional OpenSSH private key path")
+        self.has_gss = ssh_gss_supported()
+        self.gss = QCheckBox("Use Kerberos ticket (no delegation)" if self.has_gss
+                             else "Kerberos unavailable in this SSH client")
+        self.gss.setEnabled(self.has_gss)
+        self.term = QComboBox()
+        self.term.addItems(["xterm", "vt100"])
+        rows = [("Profile name", self.profile_name), ("Host/IP", self.host), ("Username", self.username), ("Password", self.password), ("Port", self.port), ("Key file", self.identity), ("GSSAPI", self.gss), ("Terminal type", self.term)]
         for idx, (label, widget) in enumerate(rows, start=2):
             grid.addWidget(QLabel(label), idx, 0)
             grid.addWidget(widget, idx, 1)
 
         self.save_profile_cb = QCheckBox("Save/update profile")
         self.save_profile_cb.setChecked(True)
-        grid.addWidget(self.save_profile_cb, 7, 1)
+        grid.addWidget(self.save_profile_cb, 10, 1)
 
         btn_row = QHBoxLayout()
         cancel_btn = QPushButton("Cancel")
@@ -199,7 +208,7 @@ class SSHDialog(QDialog):
         connect_btn.setDefault(True)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(connect_btn)
-        grid.addLayout(btn_row, 8, 0, 1, 2)
+        grid.addLayout(btn_row, 11, 0, 1, 2)
 
         if profile and profile in self.app.profile_store.profiles:
             self.profile_combo.setCurrentText(profile)
@@ -211,6 +220,13 @@ class SSHDialog(QDialog):
         p = self.app.profile_store.profiles.get(name, {})
         self.profile_name.setText(name)
         self.host.setText(p.get("host", ""))
+        self.password.clear()
+        self.identity.setText(p.get("identity", ""))
+        saved_gss = bool(p.get("gss", False))
+        self.gss.setChecked(saved_gss)
+        # Allow users to explicitly clear an older Kerberos profile; never silently downgrade it.
+        self.gss.setEnabled(self.has_gss or saved_gss)
+        self.term.setCurrentText(p.get("term", "xterm"))
         self.username.setText(p.get("username", ""))
         self.port.setText(str(p.get("port", "22")))
 
@@ -228,6 +244,9 @@ class SSHDialog(QDialog):
             "host": self.host.text().strip(),
             "username": self.username.text().strip(),
             "password": self.password.text(),
+            "identity": self.identity.text().strip(),
+            "gss": self.gss.isChecked(),
+            "term": self.term.currentText(),
             "port": port,
             "save": self.save_profile_cb.isChecked(),
         }

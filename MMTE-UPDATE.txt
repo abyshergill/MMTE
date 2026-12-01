@@ -1,0 +1,32 @@
+MMTE — complete project with the terminal update already applied
+
+Extract the MMTE folder. Run run_windows.bat on Windows, run_mac.command on macOS,
+or bash run.sh on Linux. An internet connection is needed to install dependencies
+on first launch. No existing checkout or separate patch is required.
+
+View > Appearance: persistent light/dark interface, fixed-width font and
+size, terminal foreground/background and cursor shape. Use the small sun/moon icon in the header to switch themes. Terminal defaults: Consolas 14 pt (monospace fallback), white blinking block cursor. Choose Block or Line under View > Appearance > Cursor shape; both blink. Default terminal colors follow the theme; explicit
+foreground/background choices take priority. Existing explicit editor preferences
+are respected; disable View > Open vi / vim / nano in Built-in Editor for
+in-terminal editors. New settings default to using the remote editor.
+
+Connection > SSH: optional identity path (native OpenSSH-format key, not PPK),
+password/key authentication, and xterm/vt100 terminal
+type. For encrypted private keys, prefer an SSH agent. Native SSH checks
+~/.ssh/known_hosts: provision the server's independently verified host key
+before connecting; changed/unknown keys are rejected. Kerberos is unavailable with the pinned Paramiko 5.0.0.
+If an older profile requests Kerberos, explicitly clear it to use password/key authentication. Cipher negotiation stays with Paramiko.
+Passwords and private key material are not written to the profile.
+
+Connection > Raw TCP: named host/port profiles for UTF-8 console sessions;
+no Telnet negotiation or encryption. Telnet and raw TCP do not
+protect credentials in transit. Prefer SSH for sensitive sessions.
+
+File transfers: use Utility > Files (SFTP Browser) in an SSH session.
+All connection options run in MMTE. External session and key-tool launchers
+are not included.
+
+Validation before deploying: run the existing pytest suite and the new
+screen tests. Manually check the light/dark menus and restart persistence,
+SSH authentication and resizing during login, native nano Ctrl+O / Ctrl+X,
+a real serial device, raw TCP echo, and SFTP transfers on your target OS.

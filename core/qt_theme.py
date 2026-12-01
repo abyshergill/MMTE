@@ -59,15 +59,26 @@ def _ui_font(app: QApplication) -> QFont:
     return font
 
 
-def apply_dark_theme(app: QApplication) -> bool:
-    """Fusion style + the dark palette + a UI font, **regardless of the OS light/dark setting**.
+def apply_selected_theme(app: QApplication, light: bool, *, startup: bool = False) -> None:
+    from gui.ui_style import LIGHT_TOKENS, theme_sheet
+    if startup:
+        app.setStyle("Fusion")
+        app.setFont(_ui_font(app))
+    palette = _dark_palette()
+    if light:
+        R = QPalette.ColorRole
+        palette = app.style().standardPalette()
+        for role, token in ((R.Window, 'bg0'), (R.Base, 'bg1'), (R.AlternateBase, 'bg2'),
+                            (R.Button, 'bg2'), (R.WindowText, 'text'), (R.Text, 'text'),
+                            (R.ButtonText, 'text'), (R.Highlight, 'select'), (R.HighlightedText, 'text'),
+                            (R.ToolTipBase, 'bg1'), (R.ToolTipText, 'text'), (R.PlaceholderText, 'mute')):
+            palette.setColor(role, QColor(LIGHT_TOKENS[token]))
+    app.setPalette(palette)
+    app.setStyleSheet(theme_sheet(light))
 
-    The app's stylesheet (``gui.ui_style``) is dark-only, so following a light OS
-    palette produced a half-light, half-dark window.  Always returns True.
-    """
-    app.setStyle("Fusion")
-    app.setPalette(_dark_palette())
-    app.setFont(_ui_font(app))
+
+def apply_dark_theme(app: QApplication) -> bool:
+    apply_selected_theme(app, False, startup=True)
     return True
 
 

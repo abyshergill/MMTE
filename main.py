@@ -11,8 +11,8 @@ from PyQt6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, Q
 from PyQt6.QtWidgets import QApplication, QSplashScreen
 
 from core.config import CONFIG_DIR, LOG_DIR
-from core.qt_theme import apply_dark_theme
-from gui.ui_style import APP_STYLESHEET
+from core.app_settings import AppSettings
+from core.qt_theme import apply_selected_theme
 
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "icon.svg"
 
@@ -40,8 +40,9 @@ def build_splash_pixmap(icon: QIcon | None = None) -> QPixmap:
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     card = QRectF(0.5, 0.5, width - 1, height - 1)
     gradient = QLinearGradient(0, 0, width, height)
-    gradient.setColorAt(0.0, QColor("#11151d"))
-    gradient.setColorAt(1.0, QColor("#0b0e14"))
+    palette = app.palette()
+    gradient.setColorAt(0.0, palette.alternateBase().color())
+    gradient.setColorAt(1.0, palette.window().color())
     p.setBrush(gradient)
     p.setPen(QPen(QColor("#323c52"), 1))
     p.drawRoundedRect(card, 16, 16)
@@ -63,16 +64,16 @@ def build_splash_pixmap(icon: QIcon | None = None) -> QPixmap:
     title_font.setPointSize(22)
     title_font.setBold(True)
     p.setFont(title_font)
-    p.setPen(QColor("#e6edf3"))
+    p.setPen(palette.windowText().color())
     p.drawText(QRectF(124, 42, width - 150, 36), Qt.AlignmentFlag.AlignVCenter, "Modern Multi Terminal")
 
     sub_font = QFont()
     sub_font.setPointSize(12)
     p.setFont(sub_font)
-    p.setPen(QColor("#9aa8b6"))
+    p.setPen(QApplication.palette().windowText().color())
     p.drawText(QRectF(124, 80, width - 150, 26), Qt.AlignmentFlag.AlignVCenter, "Emulator & DevOps Sequencer Suite")
 
-    p.setPen(QColor("#6b7a89"))
+    p.setPen(palette.placeholderText().color())
     p.drawText(
         QRectF(32, 140, width - 64, 60),
         Qt.TextFlag.TextWordWrap,
@@ -90,13 +91,13 @@ class Splash(QSplashScreen):
 
     def step(self, message: str) -> None:
         self.showMessage(
-            message, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom, QColor("#9aa8b6")
+            message, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom, QApplication.palette().windowText().color()
         )
         QApplication.processEvents()
 
     def drawContents(self, painter: QPainter) -> None:
         # Message sits just above the progress track, inside the card padding.
-        painter.setPen(QColor("#9aa8b6"))
+        painter.setPen(QApplication.palette().windowText().color())
         rect = self.rect().adjusted(32, 0, -32, -42)
         painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom), self.message())
 
@@ -105,7 +106,7 @@ def main():
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     app = QApplication(sys.argv)
-    apply_dark_theme(app)
+    apply_selected_theme(app, bool(AppSettings().get("light_mode", False)), startup=True)
     icon = QIcon(str(ICON_PATH)) if ICON_PATH.exists() else None
     if icon is not None:
         app.setWindowIcon(icon)
@@ -114,7 +115,6 @@ def main():
     splash.show()
     splash.step("Loading interface ...")
 
-    app.setStyleSheet(APP_STYLESHEET)
     splash.step("Loading terminal engine and AI assistant ...")
     from gui.main_window import TerminalApp  # the heavy import: keep it behind the splash
 
