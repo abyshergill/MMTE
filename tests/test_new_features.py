@@ -481,7 +481,7 @@ def test_editor_toggle_comment_and_duplicate(qapp):
 
 
 def test_sftp_double_click_opens_file_in_editor(app_window, qapp):
-    from PyQt6.QtWidgets import QListWidgetItem
+    from PyQt6.QtWidgets import QTreeWidgetItem
 
     from gui.sftp_dialog import SFTPBrowserDialog
 
@@ -496,9 +496,9 @@ def test_sftp_double_click_opens_file_in_editor(app_window, qapp):
     dialog.app, dialog.session, dialog.current_path = app_window, s, "/srv"
     dialog.status_label = QLabel()
     dialog._refresh = lambda: None
-    item = QListWidgetItem("app.yaml")
-    item.setData(Qt.ItemDataRole.UserRole, {"name": "app.yaml", "is_dir": False})
-    dialog._on_item_double_clicked(item)
+    item = QTreeWidgetItem(["app.yaml"])
+    item.setData(0, Qt.ItemDataRole.UserRole, {"name": "app.yaml", "is_dir": False})
+    dialog._on_item_double_clicked(item, 0)
     assert _pump(qapp, lambda: app_window._text_editor is not None and app_window._text_editor.documents)
     doc = app_window._text_editor.documents[0]
     assert doc.remote_path == "/srv/app.yaml" and doc.highlighter.language == "yaml"

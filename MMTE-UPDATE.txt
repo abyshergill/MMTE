@@ -10,13 +10,18 @@ foreground/background choices take priority. Existing explicit editor preference
 are respected; disable View > Open vi / vim / nano in Built-in Editor for
 in-terminal editors. New settings default to using the remote editor.
 
-Connection > SSH: optional identity path (native OpenSSH-format key, not PPK),
-password/key authentication, and xterm/vt100 terminal
-type. For encrypted private keys, prefer an SSH agent. Native SSH checks
-~/.ssh/known_hosts: provision the server's independently verified host key
-before connecting; changed/unknown keys are rejected. Kerberos is unavailable with the pinned Paramiko 5.0.0.
-If an older profile requests Kerberos, explicitly clear it to use password/key authentication. Cipher negotiation stays with Paramiko.
-Passwords and private key material are not written to the profile.
+Connection > SSH: choose Password or Private key. For key login select an
+RSA, ECDSA or Ed25519 private key, or a legacy 1024-bit ssh-dss DSA PEM key
+(only if the server still accepts it). Key passphrases are local to the key;
+passwords and passphrases are never saved in profiles. For new keys prefer
+Ed25519. Kerberos is unavailable with the pinned Paramiko 5.0.0.
+
+On an unknown server MMTE shows its key type and SHA256 fingerprint before
+sending SSH credentials. Compare it with an independently verified value, then
+choose Trust and connect, or Cancel. Trusted endpoints are stored per user in
+~/.modern_multi_terminal_emulator/trusted_ssh_hosts.sqlite3. Existing OpenSSH
+known_hosts entries are honored. Changed keys are rejected, not auto-replaced.
+DSA user-key compatibility does not enable servers with DSA-only host keys.
 
 Connection > Raw TCP: named host/port profiles for UTF-8 console sessions;
 no Telnet negotiation or encryption. Telnet and raw TCP do not

@@ -2,17 +2,19 @@ from __future__ import annotations
 import os
 import stat
 import threading
+import time
 import posixpath
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
-    QDialog, QLabel, QPushButton, QLineEdit, QComboBox, QListWidget,
-    QListWidgetItem, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QDialog, QLabel, QPushButton, QLineEdit, QComboBox, QTreeWidget, QStyle, QHeaderView,
+    QTreeWidgetItem, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout,
     QFileDialog, QMessageBox, QInputDialog
 )
 
+from core.sftp_listing import describe, matches
 from core.sftp_hops import (
     get_hops, add_jump_hop, get_active_sftp, remove_last_hop,
     upload_folder, download_folder,
@@ -73,7 +75,16 @@ class AddHopDialog(QDialog):
         self.accept()
 
 
-class DropListWidget(QListWidget):
+class FileItem(QTreeWidgetItem):
+    def __lt__(self, other):
+        col = self.treeWidget().sortColumn()
+        if col in (2, 3):
+            a, b = (i.data(col, Qt.ItemDataRole.UserRole) for i in (self, other))
+            return (a is not None, a) < (b is not None, b)
+        return self.text(col).casefold() < other.text(col).casefold()
+
+
+class DropListWidget(QTreeWidget):
     """File list that accepts local files/folders dragged in from the OS file manager."""
 
     paths_dropped = pyqtSignal(list)
@@ -81,7 +92,9 @@ class DropListWidget(QListWidget):
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setDragDropMode(QListWidget.DragDropMode.DropOnly)
+        self.setUniformRowHeights(True)
+        self.setVerticalScrollMode(QTreeWidget.ScrollMode.ScrollPerPixel)
+        self.setDragDropMode(QTreeWidget.DragDropMode.DropOnly)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -117,6 +130,7 @@ class SFTPBrowserDialog(QDialog):
         self.current_path = "."
         self.selected_entry = None
         self._nav_token = 0
+        self._listing_ready = False
 
         self._build_ui()
         self._init_hops_and_list()
@@ -130,8 +144,11 @@ class SFTPBrowserDialog(QDialog):
         self.hop_combo.addItem("Connecting...")
         self.hop_combo.currentTextChanged.connect(self._on_hop_selected)
         hop_bar.addWidget(self.hop_combo, 1)
-        add_hop_btn = QPushButton("+ Add Jump Hop")
-        add_hop_btn.setObjectName("GhostBtn")
+        hop_bar.insertWidget(0, QLabel("Connection"))
+        add_hop_btn = QPushButton("Add Jump Hop…")
+        add_hop_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
+        add_hop_btn.setToolTip("Connect to another server through the selected SSH hop")
+        add_hop_btn.setObjectName("AccentBtn")
         add_hop_btn.clicked.connect(self._add_hop_dialog)
         hop_bar.addWidget(add_hop_btn)
         rm_hop_btn = QPushButton("Remove Last Hop")
@@ -186,11 +203,44 @@ class SFTPBrowserDialog(QDialog):
         actions.addStretch(1)
         root.addLayout(actions)
 
+        filters = QHBoxLayout()
+        self.name_filter = QLineEdit()
+        self.name_filter.setPlaceholderText("Filter by name…")
+        self.name_filter.setClearButtonEnabled(True)
+        self.size_filter = QComboBox()
+        for label, bounds in [("Any size", (None, None)), ("Under 1 KiB", (None, 1024)),
+                              ("1 KiB to <1 MiB", (1024, 2**20)), ("1 MiB to <100 MiB", (2**20, 100*2**20)),
+                              ("100 MiB or more", (100*2**20, None))]:
+            self.size_filter.addItem(label, bounds)
+        self.date_filter = QComboBox()
+        for label, days in [("Any date", None), ("Last 24 hours", 1), ("Last 7 days", 7), ("Last 30 days", 30)]:
+            self.date_filter.addItem(label, days)
+        filters.addWidget(self.name_filter, 1)
+        filters.addWidget(self.size_filter)
+        filters.addWidget(self.date_filter)
+        root.addLayout(filters)
         self.list_widget = DropListWidget()
+        self.list_widget.setHeaderLabels(["Name", "Permissions", "Size (bytes)", "Modified (local time)"])
+        self.list_widget.setRootIsDecorated(False)
+        header = self.list_widget.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in (1, 2, 3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.list_widget.paths_dropped.connect(self._upload_paths)
-        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        self.list_widget.itemSelectionChanged.connect(self._sync_selection)
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.list_widget.setSortingEnabled(True)
+        self.list_widget.sortItems(0, Qt.SortOrder.AscendingOrder)
         root.addWidget(self.list_widget, 1)
+        self.name_filter.textChanged.connect(self._apply_filters)
+        self.size_filter.currentIndexChanged.connect(self._apply_filters)
+        self.date_filter.currentIndexChanged.connect(self._apply_filters)
+        # Enter in a line edit must never implicitly click the first dialog button.
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        self.path_entry.setFocus()
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("Hint")
@@ -298,6 +348,8 @@ class SFTPBrowserDialog(QDialog):
         self._nav_token += 1
         token = self._nav_token
         target_path = self.current_path
+        self._listing_ready = False
+        self.list_widget.clear()
         self._set_status("Loading...")
 
         def worker():
@@ -306,8 +358,8 @@ class SFTPBrowserDialog(QDialog):
                 raw_entries = sftp.listdir_attr(target_path)
                 resolved = []
                 for entry in raw_entries:
-                    is_dir = stat.S_ISDIR(entry.st_mode)
-                    is_link = stat.S_ISLNK(entry.st_mode)
+                    is_dir = stat.S_ISDIR(entry.st_mode or 0)
+                    is_link = stat.S_ISLNK(entry.st_mode or 0)
                     if is_link:
                         full_path = posixpath.join(target_path.rstrip("/") or "/", entry.filename)
                         try:
@@ -334,38 +386,46 @@ class SFTPBrowserDialog(QDialog):
         self.list_widget.clear()
         self.selected_entry = None
 
+        self._listing_ready = not error
         if error:
-            item = QListWidgetItem(f"\u26a0  Failed to open this folder: {error}")
-            item.setForeground(Qt.GlobalColor.red)
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.list_widget.addItem(item)
-            self._set_status("Error loading directory")
+            self._set_status(f"Failed to open this folder: {error}")
             return
-
-        if not resolved_entries:
-            item = QListWidgetItem("(this folder is empty)")
-            item.setForeground(Qt.GlobalColor.gray)
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.list_widget.addItem(item)
-            self._set_status("0 items")
-            return
-
+        self.list_widget.setSortingEnabled(False)
         for entry, is_dir in resolved_entries:
-            icon = "\U0001F4C1" if is_dir else "\U0001F4C4"
-            size = "" if is_dir else f"  ({entry.st_size:,} bytes)"
-            item = QListWidgetItem(f"{icon}  {entry.filename}{size}")
-            item.setData(Qt.ItemDataRole.UserRole, {"name": entry.filename, "is_dir": is_dir})
-            self.list_widget.addItem(item)
+            item = FileItem(describe(entry))
+            icon = QStyle.StandardPixmap.SP_DirIcon if is_dir else QStyle.StandardPixmap.SP_FileIcon
+            item.setIcon(0, self.style().standardIcon(icon))
+            item.setData(0, Qt.ItemDataRole.UserRole, {"name": entry.filename, "is_dir": is_dir})
+            item.remote_entry = entry
+            item.setData(2, Qt.ItemDataRole.UserRole, entry.st_size)
+            item.setData(3, Qt.ItemDataRole.UserRole, entry.st_mtime)
+            self.list_widget.addTopLevelItem(item)
+        self.list_widget.setSortingEnabled(True)
+        self._apply_filters()
 
-        self._set_status(f"{len(resolved_entries)} items")
+    def _apply_filters(self, *_):
+        if not self._listing_ready:
+            return
+        total = self.list_widget.topLevelItemCount()
+        visible = 0
+        name, bounds, days = self.name_filter.text().strip(), self.size_filter.currentData(), self.date_filter.currentData()
+        now = time.time()
+        for i in range(total):
+            item = self.list_widget.topLevelItem(i)
+            show = matches(item.remote_entry, name, bounds, days, now)
+            if not show:
+                item.setSelected(False)
+            item.setHidden(not show)
+            visible += int(show)
+        self._sync_selection()
+        self._set_status(f"{visible} of {total} items" if total else "This folder is empty")
 
-    def _on_item_clicked(self, item: QListWidgetItem):
-        data = item.data(Qt.ItemDataRole.UserRole)
-        if data:
-            self.selected_entry = data
+    def _sync_selection(self):
+        items = self.list_widget.selectedItems()
+        self.selected_entry = items[0].data(0, Qt.ItemDataRole.UserRole) if items else None
 
-    def _on_item_double_clicked(self, item: QListWidgetItem):
-        data = item.data(Qt.ItemDataRole.UserRole)
+    def _on_item_double_clicked(self, item, column):
+        data = item.data(0, Qt.ItemDataRole.UserRole)
         if not data:
             return
         if data["is_dir"]:

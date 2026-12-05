@@ -349,3 +349,13 @@ Distributed under the **BSD 3-Clause License**. See `LICENSE.txt` for more infor
 *Found a bug or need an enterprise protocol scraper added?* **[Open an issue or reach out to the creator ↗](https://github.com/abyshergill/MMTE)**
 
 **Leave Telnet:** With the terminal focused, press `Ctrl+]` (right bracket) to disconnect a direct Telnet tab. If you started a Telnet client inside SSH, the same shortcut reaches that client; at `telnet>` enter `quit` to return to the SSH shell. `Ctrl+[` sends Escape, not disconnect.
+
+### First SSH connection and private keys
+
+Use **Connection → SSH** and choose **Password** or **Private key**. In private-key mode, browse to the private file (not `.pub`), and enter its passphrase if encrypted. The password and passphrase are never saved in a profile. RSA, ECDSA and Ed25519 use the native Paramiko client. Legacy DSA user keys must be 1024-bit ssh-dss keys in PEM format and the server must permit them. This does not enable DSA-only server host keys; prefer Ed25519 for new keys.
+
+For an unknown host, compare the SHA256 fingerprint in **Verify SSH server** with an independently trusted copy, then choose **Trust and connect**. Cancel aborts the connection. Returning to the same host and port with the same key requires no new approval. Changed keys are rejected. MMTE also honors existing OpenSSH known_hosts entries and performs host verification on SFTP jump hops.
+
+## MCP clients
+
+See [MCP-SETUP.md](MCP-SETUP.md) for the optional local stdio bridge, supported operations and approval controls.

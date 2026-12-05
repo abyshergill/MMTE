@@ -6,6 +6,8 @@ import socket
 import threading
 import time
 import inspect
+from core.ssh_trust import configure_client
+from core.legacy_dsa import load_dsa_pem
 import paramiko
 import serial
 
@@ -114,13 +116,15 @@ def ssh_gss_supported():
 
 class SSHConnection(BaseConnection):
     label = "SSH"
-    def __init__(self, host: str, username: str, password: str = "", port: int = 22, timeout: float = 15.0, look_for_keys: bool = True, allow_agent: bool = True, *, identity=None, gss=False, term="xterm"):
+    def __init__(self, host: str, username: str, password: str = "", port: int = 22, timeout: float = 15.0, look_for_keys: bool = True, allow_agent: bool = True, *, identity=None, passphrase=None, gss=False, term="xterm"):
         self.host = host
         self.username = username
         self.password = password
         self.port = int(port or 22)
         self.timeout = timeout
         self.look_for_keys = look_for_keys
+        self.confirm_host = None
+        self.passphrase = passphrase
         self.identity = os.path.expanduser(identity) if identity else None
         self.gss = gss
         self.term = term
@@ -140,8 +144,7 @@ class SSHConnection(BaseConnection):
 
     def start(self, incoming: queue.Queue[str]) -> None:
         self.client = paramiko.SSHClient()
-        self.client.load_system_host_keys()
-        self.client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        configure_client(self.client, self.confirm_host)
         incoming.put(f"\r\n[SSH connecting to {self.host}:{self.port} as {self.username}]\r\n")
         try:
             options = {}
@@ -149,11 +152,19 @@ class SSHConnection(BaseConnection):
                 if not ssh_gss_supported():
                     raise RuntimeError("Kerberos is unavailable in this SSH client. To use a password or key, clear Kerberos in the SSH profile.")
                 options.update(gss_auth=True, gss_deleg_creds=False, gss_trust_dns=False)
+            identity = self.identity
+            if identity and os.path.isfile(identity):
+                legacy = load_dsa_pem(identity, self.passphrase)
+                if legacy is not None:
+                    options['pkey'] = legacy
+                    identity = None
+                elif self.passphrase:
+                    options['passphrase'] = self.passphrase
             self.client.connect(
                 hostname=self.host, port=self.port, username=self.username or None,
                 password=self.password or None, timeout=self.timeout,
                 look_for_keys=self.look_for_keys, allow_agent=self.allow_agent,
-                key_filename=self.identity, **options,
+                key_filename=identity, **options,
             )
             cols, rows = self.initial_size
             # open the PTY at the size actually shown; a wrong size makes the shell wrap long

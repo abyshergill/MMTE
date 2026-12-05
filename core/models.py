@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+from core.scrolling import history_window
 from core.screen_pair import ScreenPair, qt_column
 import pyte
 from PyQt6.QtGui import QTextCharFormat, QColor, QFont, QTextCursor
@@ -116,13 +117,18 @@ class TerminalSession:
         if changed:
             self.render()
 
-    def scroll_history(self, delta_lines: int) -> None:
+    def scroll_history(self, delta_lines: int, *, defer_render=False) -> bool:
         try:
             max_offset = len(self.screen.history.top)
         except Exception:
             max_offset = 0
-        self.scroll_offset = max(0, min(self.scroll_offset + delta_lines, max_offset))
-        self.render()
+        target = max(0, min(self.scroll_offset + delta_lines, max_offset))
+        if target == self.scroll_offset:
+            return False
+        self.scroll_offset = target
+        if not defer_render:
+            self.render()
+        return True
 
     def snap_to_live(self) -> None:
         if self.scroll_offset:
@@ -218,13 +224,11 @@ class TerminalSession:
         screen = self.screen
         rows = screen.lines
         cols = screen.columns
+        history_size = len(screen.history.top)
+        self.scroll_offset = min(self.scroll_offset, history_size)
+        text_widget.sync_history_bar(history_size, self.scroll_offset, rows)
         if self.scroll_offset > 0:
-            history = list(screen.history.top)
-            total_history = len(history)
-            k = min(self.scroll_offset, total_history)
-            start = total_history - k
-            end = min(total_history, start + rows)
-            from_history = history[start:end]
+            from_history = history_window(screen.history.top, self.scroll_offset, rows)
             remaining = rows - len(from_history)
             from_buffer = [screen.buffer[y] for y in range(remaining)] if remaining > 0 else []
             display_rows = from_history + from_buffer

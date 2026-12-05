@@ -3,7 +3,8 @@ from gui.bracket_keys import bracket_control
 from gui.helpers import mono_font
 from PyQt6.QtCore import Qt, QEvent, QTimer
 from PyQt6.QtGui import QColor, QPainter, QTextCharFormat, QTextCursor, QTextOption
-from PyQt6.QtWidgets import QPlainTextEdit, QTextEdit
+from PyQt6.QtWidgets import QPlainTextEdit, QTextEdit, QScrollBar
+from core.scrolling import WheelLines, history_position
 from core.theme import terminal_colors
 
 
@@ -20,6 +21,12 @@ class TerminalWidget(QPlainTextEdit):
         super().__init__()
         self.app = app
         self.session = None
+        self.history_bar = None
+        self._wheel_lines = WheelLines()
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.setInterval(16)
+        self._scroll_timer.timeout.connect(self._paint_scrollback)
         self._cursor_pos = None
         self._cursor_on = True
         self._cursor_timer = QTimer(self)
@@ -207,6 +214,52 @@ class TerminalWidget(QPlainTextEdit):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def create_history_bar(self, parent):
+        # The document contains only one frame. Its built-in scrollbar cannot
+        # represent the pyte history, so reserve a separate strip beside it.
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        bar = self.history_bar = QScrollBar(Qt.Orientation.Vertical, parent)
+        bar.setObjectName("TerminalHistoryBar")
+        bar.setAccessibleName("Terminal scrollback")
+        bar.setToolTip("Scroll terminal history · bottom returns to live output")
+        bar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bar.setRange(0, 0)
+        bar.setEnabled(False)
+        bar.valueChanged.connect(self._bar_moved)
+        return bar
+
+    def sync_history_bar(self, length, offset, rows):
+        bar = self.history_bar
+        if bar is None:
+            return
+        blocked = bar.blockSignals(True)
+        try:
+            bar.setRange(0, length)
+            bar.setPageStep(max(1, rows))
+            bar.setValue(history_position(length, offset))
+            bar.setEnabled(length > 0)
+        finally:
+            bar.blockSignals(blocked)
+
+    def _bar_moved(self, value):
+        if self.session is None:
+            return
+        target = history_position(len(self.session.screen.history.top), value)
+        if self.session.scroll_history(target - self.session.scroll_offset, defer_render=True):
+            if not self._scroll_timer.isActive():
+                self._scroll_timer.start()
+
+    def scroll_wheel(self, event):
+        lines = self._wheel_lines.take(event.pixelDelta().y(), event.angleDelta().y(),
+                                       self.fontMetrics().lineSpacing())
+        if lines and self.session.scroll_history(lines, defer_render=True):
+            if not self._scroll_timer.isActive():
+                self._scroll_timer.start()
+
+    def _paint_scrollback(self):
+        if self.session is not None:
+            self.session.render()
 
     def wheelEvent(self, event):
         if self.session is not None:

@@ -206,6 +206,9 @@ QScrollBar::handle:horizontal { background: @line2@; border-radius: 4px; min-wid
 QScrollBar::handle:hover { background: @mute@; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QScrollBar#TerminalHistoryBar:vertical { width: 14px; margin: 0; background: @bg2@; border-radius: 6px; }
+QScrollBar#TerminalHistoryBar::handle:vertical { background: @mute@; border-radius: 5px; margin: 2px; min-height: 28px; }
+QScrollBar#TerminalHistoryBar::handle:vertical:hover, QScrollBar#TerminalHistoryBar::handle:vertical:pressed { background: @accent@; }
 
 QProgressBar {
     background-color: @bg2@; border: 1px solid @line@; border-radius: 5px; text-align: center; height: 14px;

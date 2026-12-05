@@ -3,6 +3,7 @@ import os
 import stat
 import posixpath
 import paramiko
+from core.ssh_trust import configure_client
 
 def get_hops(session):
     """Lazily initialize hop 0 (the direct connection) and return the hop list."""
@@ -31,18 +32,23 @@ def add_jump_hop(session, host: str, port: int, username: str, password: str):
     channel = transport.open_channel("direct-tcpip", (host, port), ("127.0.0.1", 0))
 
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(
-        hostname=host,
-        port=port,
-        username=username or None,
-        password=password or None,
-        sock=channel,
-        look_for_keys=not bool(password),
-        allow_agent=not bool(password),
-        timeout=15,
-    )
-    sftp = client.open_sftp()
+    try:
+        configure_client(client, getattr(session.connection, "confirm_host", None))
+        client.connect(
+            hostname=host,
+            port=port,
+            username=username or None,
+            password=password or None,
+            sock=channel,
+            look_for_keys=not bool(password),
+            allow_agent=not bool(password),
+            timeout=15,
+        )
+        sftp = client.open_sftp()
+    except BaseException:
+        client.close()
+        channel.close()
+        raise
 
     label = f"Hop {len(hops) + 1}: {username + '@' if username else ''}{host}"
     hops.append({"label": label, "client": client, "sftp": sftp})

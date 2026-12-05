@@ -183,22 +183,43 @@ class SSHDialog(QDialog):
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.port = QLineEdit("22")
 
+        self.method = QComboBox()
+        self.method.addItems(["Password", "Private key"])
         self.identity = QLineEdit()
-        self.identity.setPlaceholderText("Optional OpenSSH private key path")
+        self.identity.setPlaceholderText("RSA, ECDSA, Ed25519 or legacy DSA (PEM)")
+        key_box = QWidget()
+        key_row = QHBoxLayout(key_box)
+        key_row.setContentsMargins(0, 0, 0, 0)
+        key_row.addWidget(self.identity)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse_key)
+        key_row.addWidget(browse)
+        self.passphrase = QLineEdit()
+        self.passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        self.passphrase.setPlaceholderText("Optional; never saved")
         self.has_gss = ssh_gss_supported()
         self.gss = QCheckBox("Use Kerberos ticket (no delegation)" if self.has_gss
                              else "Kerberos unavailable in this SSH client")
         self.gss.setEnabled(self.has_gss)
         self.term = QComboBox()
         self.term.addItems(["xterm", "vt100"])
-        rows = [("Profile name", self.profile_name), ("Host/IP", self.host), ("Username", self.username), ("Password", self.password), ("Port", self.port), ("Key file", self.identity), ("GSSAPI", self.gss), ("Terminal type", self.term)]
+        rows = [("Profile name", self.profile_name), ("Host/IP", self.host), ("Username", self.username),
+                ("Port", self.port), ("Login method", self.method), ("Password", self.password),
+                ("Private key file", key_box), ("Key passphrase", self.passphrase),
+                ("GSSAPI", self.gss), ("Terminal type", self.term)]
+        self.auth_rows = []
         for idx, (label, widget) in enumerate(rows, start=2):
-            grid.addWidget(QLabel(label), idx, 0)
+            caption = QLabel(label)
+            grid.addWidget(caption, idx, 0)
             grid.addWidget(widget, idx, 1)
+            if widget in (self.password, key_box, self.passphrase):
+                self.auth_rows.append((caption, widget))
+        self.method.currentIndexChanged.connect(self._show_method)
+        self._show_method(0)
 
         self.save_profile_cb = QCheckBox("Save/update profile")
         self.save_profile_cb.setChecked(True)
-        grid.addWidget(self.save_profile_cb, 10, 1)
+        grid.addWidget(self.save_profile_cb, 12, 1)
 
         btn_row = QHBoxLayout()
         cancel_btn = QPushButton("Cancel")
@@ -208,11 +229,22 @@ class SSHDialog(QDialog):
         connect_btn.setDefault(True)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(connect_btn)
-        grid.addLayout(btn_row, 11, 0, 1, 2)
+        grid.addLayout(btn_row, 13, 0, 1, 2)
 
         if profile and profile in self.app.profile_store.profiles:
             self.profile_combo.setCurrentText(profile)
             self.password.setFocus()
+
+    def _show_method(self, index):
+        for caption, widget in self.auth_rows:
+            visible = (widget is self.password) == (index == 0)
+            caption.setVisible(visible)
+            widget.setVisible(visible)
+
+    def _browse_key(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select SSH private key")
+        if path:
+            self.identity.setText(path)
 
     def _load_profile(self, name: str):
         if not name:
@@ -221,7 +253,9 @@ class SSHDialog(QDialog):
         self.profile_name.setText(name)
         self.host.setText(p.get("host", ""))
         self.password.clear()
+        self.passphrase.clear()
         self.identity.setText(p.get("identity", ""))
+        self.method.setCurrentIndex(int(bool(p.get("identity"))))
         saved_gss = bool(p.get("gss", False))
         self.gss.setChecked(saved_gss)
         # Allow users to explicitly clear an older Kerberos profile; never silently downgrade it.
@@ -239,12 +273,18 @@ class SSHDialog(QDialog):
         except ValueError:
             QMessageBox.critical(self, "Invalid port", "Port must be numeric.")
             return
+        use_key = self.method.currentIndex() == 1
+        identity = self.identity.text().strip() if use_key else ""
+        if use_key and (not identity or not Path(identity).expanduser().is_file()):
+            QMessageBox.warning(self, "Private key required", "Select a readable private key file, not a .pub file.")
+            return
         self.result = {
             "profile_name": self.profile_name.text().strip(),
             "host": self.host.text().strip(),
             "username": self.username.text().strip(),
-            "password": self.password.text(),
-            "identity": self.identity.text().strip(),
+            "password": "" if use_key else self.password.text(),
+            "passphrase": self.passphrase.text() if use_key else None,
+            "identity": identity,
             "gss": self.gss.isChecked(),
             "term": self.term.currentText(),
             "port": port,

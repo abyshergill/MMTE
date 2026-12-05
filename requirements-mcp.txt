@@ -1,0 +1,2 @@
+# Optional, needed only by the local MCP client process, not by normal MMTE.
+mcp>=1.12,<2

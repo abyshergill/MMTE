@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from gui.mcp_sharing import Sharing
 from core.app_settings import AppSettings
 from core.config import APP_NAME, CONFIG_DIR, LOG_DIR, PROFILES_FILE, TELNET_PROFILES_FILE
 from core.connections import BaseConnection, RawConnection, SSHConnection, SerialConnection, TelnetConnection
@@ -268,6 +269,8 @@ class TerminalApp(QMainWindow):
         self.pause_logging_action.setEnabled(False)
         self.stop_logging_action.setEnabled(False)
 
+        ai_menu = menubar.addMenu("&AI")
+        self.mcp_sharing = Sharing(self, ai_menu.addMenu("MCP Sharing"))
         # Single initialization for AI Assistant Dock Panel
         try:
             self.ai_dock = QDockWidget("AI Test Engineer", self)
@@ -277,7 +280,6 @@ class TerminalApp(QMainWindow):
             # Hidden at launch; open it from AI > AI Assistant Window.
             self.ai_dock.hide()
 
-            ai_menu = menubar.addMenu("&AI")
             ai_window_action = self.ai_dock.toggleViewAction()
             ai_window_action.setText("AI Assistant Window")
             ai_menu.addAction(ai_window_action)
@@ -510,11 +512,13 @@ class TerminalApp(QMainWindow):
         t_name = name if (name and isinstance(name, str)) else f"Terminal {idx}"
 
         frame = QWidget()
-        frame_layout = QVBoxLayout(frame)
+        frame_layout = QHBoxLayout(frame)
         frame_layout.setContentsMargins(10, 10, 10, 10)
+        frame_layout.setSpacing(2)
         terminal = TerminalWidget(self)
         self.style_terminal(terminal)
-        frame_layout.addWidget(terminal)
+        frame_layout.addWidget(terminal, 1)
+        frame_layout.addWidget(terminal.create_history_bar(frame))
 
         session = TerminalSession(app=self, name=t_name, frame=frame, terminal=terminal)
         session.highlight = bool(self.settings.get("syntax_highlighting", True))
@@ -561,6 +565,8 @@ class TerminalApp(QMainWindow):
         return False
 
     def close_session_direct(self, s: TerminalSession):
+        if self.mcp_sharing.session is s:
+            self.mcp_sharing.stop()
         if s.recorder is not None:
             # Don't lose a recording because its tab was closed: hand it to the editor unsaved.
             self.stop_macro_recording(s, ask_to_save=False)
@@ -628,10 +634,9 @@ class TerminalApp(QMainWindow):
         self.select_session(session)
 
     def handle_mousewheel(self, session: TerminalSession, event) -> None:
-        self.select_session(session)
-        delta = event.angleDelta().y()
-        steps = int(delta / 120) if abs(delta) >= 120 else (1 if delta > 0 else -1)
-        session.scroll_history(steps * 3)
+        if self.active_session is not session:
+            self.select_session(session)
+        session.terminal.scroll_wheel(event)
 
     def handle_terminal_key(self, session: TerminalSession, event) -> bool:
         key = event.key()
@@ -887,6 +892,7 @@ class TerminalApp(QMainWindow):
         else:
             log_state = "OFF"
         base = f"{s.name}  \u00b7  {s.connected_label}  \u00b7  Logging: {log_state}"
+        base += "  ·  " + self.mcp_sharing.header(s)
         if s.recorder is not None:
             base += "  \u00b7  Macro: REC"
         if s.scroll_offset:
@@ -977,10 +983,10 @@ class TerminalApp(QMainWindow):
             host=d.result["host"],
             username=d.result["username"],
             password=d.result["password"],
-            identity=d.result.get("identity"), gss=d.result.get("gss", False), term=d.result.get("term", "xterm"),
+            passphrase=d.result.get("passphrase"), identity=d.result.get("identity"), gss=d.result.get("gss", False), term=d.result.get("term", "xterm"),
             port=d.result["port"],
-            look_for_keys=not bool(d.result["password"]),
-            allow_agent=not bool(d.result["password"]),
+            look_for_keys=not bool(d.result["password"] or d.result.get("identity")),
+            allow_agent=not bool(d.result["password"] or d.result.get("identity")),
         )
         self.connect_session(s, conn, f"SSH {d.result['host']}")
 
@@ -1004,6 +1010,30 @@ class TerminalApp(QMainWindow):
             self.telnet_profile_store.upsert(pn, {"host": d.result["host"], "port": d.result["port"]})
         self.connect_session(s, TelnetConnection(d.result["host"], d.result["port"]), f"Telnet {d.result['host']}")
 
+    def _confirm_host(self, session, host, algorithm, fingerprint):
+        completed = threading.Event()
+        accepted = []
+        def prompt():
+            try:
+                if session not in self.sessions:
+                    return
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setTextFormat(Qt.TextFormat.PlainText)
+                box.setWindowTitle("Verify SSH server")
+                box.setText(f"First connection to {host}\n\nHost key: {algorithm}\n{fingerprint}\n\nCompare this fingerprint with your administrator’s copy before trusting it.")
+                trust = box.addButton("Trust and connect", QMessageBox.ButtonRole.AcceptRole)
+                cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(cancel)
+                box.setEscapeButton(cancel)
+                box.exec()
+                accepted.append(box.clickedButton() is trust and session in self.sessions)
+            finally:
+                completed.set()
+        self.after(0, prompt)
+        completed.wait()
+        return bool(accepted and accepted[0])
+
     def connect_session(self, s: TerminalSession, conn: BaseConnection, label: str):
         if s.connection:
             s.close()
@@ -1016,6 +1046,8 @@ class TerminalApp(QMainWindow):
         except Exception:
             pass
         conn.initial_size = (s.cols, s.rows)
+        if isinstance(conn, SSHConnection):
+            conn.confirm_host = lambda host, kind, fp: self._confirm_host(s, host, kind, fp)
 
         def worker():
             try:
@@ -1680,6 +1712,7 @@ class TerminalApp(QMainWindow):
         if self._text_editor is not None and self._text_editor.isVisible() and not self._text_editor.close():
             event.ignore()  # the user cancelled closing an editor tab with unsaved changes
             return
+        self.mcp_sharing.stop()
         for s in list(self.sessions):
             s.close()
         event.accept()
