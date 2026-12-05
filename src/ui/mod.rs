@@ -4,6 +4,7 @@ pub mod dialogs;
 pub mod editor;
 pub mod fonts;
 pub mod icon;
+pub mod mcp_sharing;
 pub mod term_view;
 pub mod theme;
 pub mod windows;

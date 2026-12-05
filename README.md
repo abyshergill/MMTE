@@ -28,6 +28,9 @@ so no system library is required). Python 3 is only needed to run `.py` scripts 
 | TTL interpreter + Python bridge | `src/script.rs`, `src/prelude.py` |
 | Plugins (menu items, script functions, output hooks) | `src/plugins.rs` |
 | SFTP + jump hops | `src/sftp.rs`, `src/ui/windows.rs` |
+| SSH host trust, legacy DSA user keys | `src/hostkeys.rs`, `src/dsa.rs` |
+| Wheel / history-bar scrolling | `src/scrolling.rs`, `src/ui/term_view.rs` |
+| MCP sharing (bridge + `mmte --mcp` server) | `src/mcp.rs`, `src/ui/mcp_sharing.rs` |
 | Text editor | `src/editlogic.rs`, `src/ui/editor.rs` |
 | Multi-Script Suite | `src/suite.rs` |
 | AI assistant | `src/ai/*`, `src/ui/ai_panel.rs` |
@@ -57,10 +60,20 @@ connected on Windows / Linux, Ctrl+letters go to the remote program instead).
 
 ## Connections
 
-- **SSH**: password, SSH agent, `~/.ssh` keys or a **key file** chosen in the dialog (OpenSSH format; with
-  a key file the password unlocks an encrypted key), and **terminal type** xterm or vt100. Profiles store
-  host, user, port, key path and terminal type, never the password. Kerberos (GSSAPI) is not available in
-  this SSH client; an older profile that asks for it fails with a clear message until you clear it.
+- **SSH**: choose the **Login method**. *Password* shows the password field; *Private key* shows the key
+  file (Browse…) and an optional **Key passphrase** that is never saved. RSA, ECDSA and Ed25519 keys work,
+  and so do legacy 1024-bit **DSA** keys in PEM form for old devices (user login only; DSA is never accepted
+  as a server host key; macOS and Linux builds only, because the Windows build has no OpenSSL). The SSH agent and `~/.ssh` default keys are tried only when you give neither a
+  password nor a key file. **Terminal type** is xterm or vt100. Profiles store host, user, port, key path and
+  terminal type, never the password or passphrase; loading a profile picks the login method from whether it
+  has a key. Kerberos (GSSAPI) is not available in this SSH client; an older profile that asks for it fails
+  with a clear message until you clear it.
+- **Scrolling**: the mouse wheel and touchpad scroll the history smoothly (one notch = 3 lines, partial
+  touchpad movement adds up). The 14 px bar beside the terminal shows where you are in the history: drag
+  it, or click the track to move a page; the bottom is live output.
+- **SFTP browser**: a sortable table with Name, Permissions, Size (bytes) and Modified (local time). Filter by
+  name, size (under 1 KiB … 100 MiB or more) and date (last 24 hours / 7 days / 30 days). The status line
+  shows how many items match.
 - **Telnet** reports the window size to the device (NAWS), so long lines wrap and full-screen editors fit.
   `Ctrl+]` (or `Ctrl+5`) leaves a direct Telnet tab. Inside SSH the same key reaches a nested telnet client
   (type `quit` at `telnet>`). `Ctrl+[` sends Escape.
@@ -68,6 +81,14 @@ connected on Windows / Linux, Ctrl+letters go to the remote program instead).
   Telnet negotiation and no encryption, so prefer SSH for anything sensitive.
 - On Windows / Linux, `Ctrl+V` and `Ctrl+X` go to the remote program (nano: next page / exit); paste with
   `Ctrl+Shift+V` or the right-click menu.
+
+## MCP: let a local AI client read the terminal
+
+**AI → MCP Sharing** shares the current terminal with an AI client on this computer (Claude Code, Claude
+Desktop, Cursor, VS Code ...). The app binary is also the MCP server: register `mmte --mcp` once (**AI → MCP
+Sharing → Set up an AI client…** shows the exact command and JSON for this machine). Tools: `mmte_status`,
+`mmte_read_output` (a credential-masked excerpt you review and approve) and `mmte_request_diagnostic`
+(`uname -a`, `uptime` or `pwd`, sent only after you approve). Details in [MCP-SETUP.md](MCP-SETUP.md).
 
 ## Macro recording: Python or Tera Term
 
@@ -88,11 +109,16 @@ servers, with a keyword (BM25) fallback when none is reachable.
 
 ## Security
 
-- **SSH host keys are verified** before any password or key is offered. Keys are checked against
-  `~/.ssh/known_hosts` and the app's own `known_hosts` file. A new host must be approved once (the
-  fingerprint is shown); a host whose key **changed** is refused unless you explicitly accept the new key.
-- **Passwords are never written to disk.** Profiles store host, user and port only. The SSH password is
-  kept in memory only while the terminal is connected, password prompts in scripts and macros are masked,
+- **SSH host keys are verified** before any password or key is offered, for terminals and for every SFTP
+  jump hop. Keys are checked against `~/.ssh/known_hosts` and the app's own pins (per `host:port`). A new
+  host must be approved in **Verify SSH server** (compare the SHA256 fingerprint with your administrator's
+  copy; Cancel is the safe answer). Without anyone to ask, the connection is refused. A host whose key
+  **changed** is always blocked, with no prompt: verify the replacement with your administrator and remove
+  the old line from `~/.modern_multi_terminal_emulator/known_hosts`.
+- **MCP sharing is off until you turn it on**, covers one terminal, and every screen excerpt or diagnostic
+  command needs your approval in the app. See [MCP-SETUP.md](MCP-SETUP.md).
+- **Passwords are never written to disk.** Profiles store host, user and port only. The SSH password and
+  key passphrase are kept in memory only while the terminal is connected, password prompts in scripts and macros are masked,
   and recorded macros never contain a typed password.
 - **Private files.** The settings folder is owner-only (0700) and everything in it - API keys, saved
   host keys, RAG memories - and new log files are created owner-only (0600).
@@ -125,5 +151,5 @@ paramiko is not available.
 ## Developer switches
 
 `MMTE_SCREENSHOT=out.png` saves a screenshot and quits; `MMTE_DEMO=1` pre-fills the terminal; `MMTE_DEMO_LIGHT=1` shows the light theme without saving it;
-`MMTE_DEMO_WINDOW=ssh|telnet|raw|serial|suite|profiles|plugins|samples|about|editor|ai|llm|rag` opens a window;
+`MMTE_DEMO_WINDOW=ssh|sshkey|telnet|raw|serial|sftp|mcp|suite|profiles|plugins|samples|about|editor|ai|llm|rag` opens a window;
 `MMTE_AUTOTELNET=host:port` connects at start-up.

@@ -1,23 +1,21 @@
 //! SSH host key verification.
 //!
 //! Before any password or key is offered, the server's host key is checked against
-//! `~/.ssh/known_hosts` and the app's own store (`~/.modern_multi_terminal_emulator/known_hosts`).
-//! An unknown host must be approved once (trust on first use); a host whose key *changed* is
-//! refused unless the user explicitly accepts the new key.
+//! `~/.ssh/known_hosts` and the app's own pins (`~/.modern_multi_terminal_emulator/known_hosts`).
+//! Pins are per `[host]:port`, so trusting one port says nothing about another.
+//!
+//! * An unknown host must be approved by the operator ("Verify SSH server"). Without a UI to
+//!   ask, the connection fails closed.
+//! * A host whose key (or key type) changed is always refused, without a prompt. The operator
+//!   has to verify the replacement out of band and remove the old pin.
+//! * Two approvals racing each other never overwrite one another: the first pin wins and the
+//!   second connection is re-verified against it.
 
 use parking_lot::Mutex;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Question {
-    /// First time this host is seen.
-    Unknown,
-    /// The host presented a different key than the one on record (possible interception).
-    Changed,
-}
-
-/// `(host label, key type, SHA256 fingerprint, question) -> trust?`
-pub type Prompt = Box<dyn Fn(&str, &str, &str, Question) -> bool + Send + Sync>;
+/// `(host label, key algorithm, SHA256 fingerprint) -> trust?`
+pub type Prompt = Box<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 
 static PROMPT: Mutex<Option<Prompt>> = Mutex::new(None);
 static STORE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -31,13 +29,22 @@ thread_local! {
     pub static TEST_ANSWER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Install the question shown to the user. Without one, unknown hosts are accepted and recorded
-/// (like OpenSSH's `accept-new`) and changed keys are always refused.
+/// Install the question shown to the user for unknown hosts. Without one, unknown hosts are refused.
 pub fn set_prompt(prompt: Prompt) {
     *PROMPT.lock() = Some(prompt);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread store used by policy tests.
+    pub static STORE_PATH_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn store_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = STORE_PATH_OVERRIDE.with(|c| c.borrow().clone()) {
+        return p;
+    }
     if let Some(p) = STORE.lock().clone() {
         return p;
     }
@@ -120,22 +127,87 @@ pub fn check_store(entries: &[(String, String, String)], host: &str, port: u16, 
     }
 }
 
-fn ask(host_label: &str, key_type: &str, fingerprint: &str, q: Question) -> Option<bool> {
+fn ask(host_label: &str, key_type: &str, fingerprint: &str) -> bool {
     #[cfg(test)]
-    if let Some(a) = TEST_ANSWER.with(|c| c.get()) {
-        return Some(a);
+    {
+        if let Some(a) = TEST_ANSWER.with(|c| c.get()) {
+            return a;
+        }
+        // the end-to-end tests run throwaway servers on loopback from worker threads
+        if host_label.starts_with("[127.0.0.1]:") {
+            return true;
+        }
     }
-    PROMPT.lock().as_ref().map(|p| p(host_label, key_type, fingerprint, q))
+    // fail closed when nobody can be asked
+    PROMPT.lock().as_ref().map(|p| p(host_label, key_type, fingerprint)).unwrap_or(false)
+}
+
+/// Text of the "Verify SSH server" question.
+pub fn first_use_message(host: &str, key_type: &str, fingerprint: &str) -> String {
+    format!("First connection to {host}\n\nHost key: {key_type}\n{fingerprint}\n\nCompare this fingerprint with your administrator's copy before trusting it.")
+}
+
+/// Host as OpenSSH writes it: `host` on port 22, `[host]:port` otherwise.
+pub fn host_label(host: &str, port: u16) -> String {
+    if port == 22 { host.to_string() } else { format!("[{host}]:{port}") }
+}
+
+pub fn changed_message(host_label: &str) -> String {
+    format!("SSH host key changed for {host_label}. Connection blocked. Verify the replacement with your administrator.")
+}
+
+pub fn cancelled_message(host_label: &str) -> String {
+    format!("SSH host {host_label} was not trusted. Connection cancelled.")
+}
+
+/// SSH wire name of a host key type.
+pub fn algorithm(kind: ssh2::HostKeyType) -> &'static str {
+    match kind {
+        ssh2::HostKeyType::Rsa => "ssh-rsa",
+        ssh2::HostKeyType::Dss => "ssh-dss",
+        ssh2::HostKeyType::Ecdsa256 => "ecdsa-sha2-nistp256",
+        ssh2::HostKeyType::Ecdsa384 => "ecdsa-sha2-nistp384",
+        ssh2::HostKeyType::Ecdsa521 => "ecdsa-sha2-nistp521",
+        ssh2::HostKeyType::Ed25519 => "ssh-ed25519",
+        _ => "unknown",
+    }
+}
+
+/// The policy, independent of SSH: `known` is the verdict from the stores. On approval the pin is
+/// added unless a competing approval got there first, in which case the key must match it.
+pub fn decide(verdict: Verdict, host: &str, port: u16, key_type: &str, key_b64: &str, fingerprint: &str) -> Result<(), String> {
+    let shown = host_label(host, port);
+    match verdict {
+        Verdict::Trusted => Ok(()),
+        Verdict::Changed => Err(changed_message(&shown)),
+        Verdict::Unknown => {
+            if !ask(&shown, key_type, fingerprint) {
+                return Err(cancelled_message(&shown));
+            }
+            // the question may have been open for a while: re-read under the lock, never replace
+            let _guard = STORE_LOCK.lock();
+            let mut entries = load_store();
+            match check_store(&entries, host, port, key_b64) {
+                Verdict::Trusted => Ok(()),
+                Verdict::Changed => Err(changed_message(&shown)),
+                Verdict::Unknown => {
+                    entries.push((label(host, port), key_type.to_string(), key_b64.to_string()));
+                    save_store(&entries)
+                }
+            }
+        }
+    }
 }
 
 /// Verify the host key of a session whose handshake just completed. Must run before authentication.
 pub fn verify(sess: &ssh2::Session, host: &str, port: u16) -> Result<(), String> {
     let (key, kind) = sess.host_key().ok_or("the server did not present a host key")?;
     let key_b64 = base64(key);
-    let key_type = format!("{kind:?}");
+    let key_type = algorithm(kind);
+    // OpenSSH form: `SHA256:` + unpadded base64
     let fingerprint = sess.host_key_hash(ssh2::HashType::Sha256).map(|h| format!("SHA256:{}", base64(h).trim_end_matches('='))).unwrap_or_else(|| "unknown".into());
     let mut verdict = check_store(&load_store(), host, port, &key_b64);
-    // the user's OpenSSH file is honoured too (read-only); the app store wins when it has an answer
+    // the user's OpenSSH file is honoured too (read-only)
     if verdict == Verdict::Unknown && !cfg!(test) {
         if let (Some(home), Ok(mut kh)) = (dirs::home_dir(), sess.known_hosts()) {
             let file = home.join(".ssh").join("known_hosts");
@@ -148,39 +220,7 @@ pub fn verify(sess: &ssh2::Session, host: &str, port: u16) -> Result<(), String>
             }
         }
     }
-    let host_label = if port == 22 { host.to_string() } else { format!("{host}:{port}") };
-    match verdict {
-        Verdict::Trusted => Ok(()),
-        Verdict::Unknown => {
-            // no prompt installed (headless use): accept and record, like OpenSSH accept-new
-            if ask(&host_label, &key_type, &fingerprint, Question::Unknown).unwrap_or(true) {
-                // the question may have been open for a while: re-read under the lock
-                let _guard = STORE_LOCK.lock();
-                let mut entries = load_store();
-                let l = label(host, port);
-                entries.retain(|e| e.0 != l);
-                entries.push((l, key_type, key_b64));
-                save_store(&entries)
-            } else {
-                Err(format!("the host key of {host_label} was not trusted ({fingerprint})"))
-            }
-        }
-        Verdict::Changed => {
-            if ask(&host_label, &key_type, &fingerprint, Question::Changed).unwrap_or(false) {
-                let _guard = STORE_LOCK.lock();
-                let mut entries = load_store();
-                let l = label(host, port);
-                entries.retain(|e| e.0 != l);
-                entries.push((l, key_type, key_b64));
-                save_store(&entries)
-            } else {
-                Err(format!(
-                    "HOST KEY CHANGED for {host_label} ({fingerprint}). The connection was refused because someone may be intercepting it. If the server was reinstalled, remove its line from {} and connect again.",
-                    store_path().display()
-                ))
-            }
-        }
-    }
+    decide(verdict, host, port, key_type, &key_b64, &fingerprint)
 }
 
 #[cfg(test)]
@@ -206,5 +246,72 @@ mod tests {
         // host names compare case-insensitively
         let e2 = vec![("[router.lab]:22".to_string(), "Rsa".to_string(), "K".to_string())];
         assert_eq!(check_store(&e2, "Router.LAB", 22, "K"), Verdict::Trusted);
+    }
+
+    fn with_store<T>(f: impl FnOnce() -> T) -> T {
+        // tests run in parallel: a private store per test
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("mmte_trust_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        let _ = std::fs::remove_file(&path);
+        STORE_PATH_OVERRIDE.with(|c| *c.borrow_mut() = Some(path.clone()));
+        let out = f();
+        STORE_PATH_OVERRIDE.with(|c| *c.borrow_mut() = None);
+        let _ = std::fs::remove_file(&path);
+        out
+    }
+
+    #[test]
+    fn unknown_host_without_a_ui_fails_closed() {
+        with_store(|| {
+            TEST_ANSWER.with(|c| c.set(None));
+            let err = decide(Verdict::Unknown, "10.1.1.1", 22, "ssh-ed25519", "AAAA", "SHA256:x").unwrap_err();
+            assert_eq!(err, "SSH host 10.1.1.1 was not trusted. Connection cancelled.");
+            assert!(load_store().is_empty());
+        })
+    }
+
+    #[test]
+    fn cancel_and_trust() {
+        with_store(|| {
+            TEST_ANSWER.with(|c| c.set(Some(false)));
+            assert_eq!(decide(Verdict::Unknown, "h", 2222, "ssh-rsa", "K1", "f").unwrap_err(), "SSH host [h]:2222 was not trusted. Connection cancelled.");
+            TEST_ANSWER.with(|c| c.set(Some(true)));
+            decide(Verdict::Unknown, "h", 2222, "ssh-rsa", "K1", "f").unwrap();
+            assert_eq!(check_store(&load_store(), "h", 2222, "K1"), Verdict::Trusted);
+            // trust is port specific
+            assert_eq!(check_store(&load_store(), "h", 22, "K1"), Verdict::Unknown);
+            TEST_ANSWER.with(|c| c.set(None));
+        })
+    }
+
+    #[test]
+    fn changed_key_is_blocked_without_asking() {
+        with_store(|| {
+            // even a "yes" answer must not matter: the prompt is never shown
+            TEST_ANSWER.with(|c| c.set(Some(true)));
+            let err = decide(Verdict::Changed, "h", 22, "ssh-rsa", "K2", "f").unwrap_err();
+            assert_eq!(err, "SSH host key changed for h. Connection blocked. Verify the replacement with your administrator.");
+            TEST_ANSWER.with(|c| c.set(None));
+        })
+    }
+
+    #[test]
+    fn competing_approval_is_not_overwritten() {
+        with_store(|| {
+            TEST_ANSWER.with(|c| c.set(Some(true)));
+            // both connections saw "unknown"; the first approval pins K1
+            decide(Verdict::Unknown, "h", 22, "ssh-rsa", "K1", "f").unwrap();
+            let err = decide(Verdict::Unknown, "h", 22, "ssh-rsa", "K2", "f").unwrap_err();
+            assert!(err.contains("host key changed"), "{err}");
+            let pins: Vec<_> = load_store().into_iter().filter(|e| e.0 == "[h]:22").collect();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].2, "K1");
+            TEST_ANSWER.with(|c| c.set(None));
+        })
+    }
+
+    #[test]
+    fn prompt_text() {
+        assert!(first_use_message("h", "ssh-ed25519", "SHA256:x").starts_with("First connection to h\n\nHost key: ssh-ed25519\nSHA256:x"));
     }
 }

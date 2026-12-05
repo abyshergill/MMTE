@@ -126,7 +126,7 @@ impl AiPanel {
         self.connect_request.take()
     }
 
-    pub fn menu(&mut self, ui: &mut egui::Ui) {
+    pub fn menu(&mut self, ui: &mut egui::Ui, extra: &mut dyn FnMut(&mut egui::Ui)) {
         ui.menu_button("AI", |ui| {
             if ui.checkbox(&mut self.open, "AI Assistant Window").changed() {
                 self.focus_input = self.open;
@@ -139,6 +139,8 @@ impl AiPanel {
                 self.open_settings();
                 ui.close();
             }
+            ui.separator();
+            extra(ui);
         });
     }
 

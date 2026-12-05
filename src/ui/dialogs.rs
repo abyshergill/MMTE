@@ -32,7 +32,11 @@ pub struct SshForm {
     user: String,
     password: String,
     port: String,
+    /// Login method: false = password, true = private key.
+    use_key: bool,
     identity: String,
+    /// Unlocks the key file; never saved.
+    passphrase: String,
     term: String,
     gss: bool,
     /// Kerberos cannot be turned on here; an old profile that has it may only clear it.
@@ -106,6 +110,8 @@ pub struct PendingGate {
 pub struct PendingConfirm {
     pub title: String,
     pub message: String,
+    pub yes: String,
+    pub no: String,
     pub reply: crossbeam_channel::Sender<bool>,
 }
 
@@ -131,6 +137,16 @@ impl Dialogs {
         self.current = Dlg::Ssh(f);
     }
 
+    /// Screenshot helper: the SSH dialog in private-key mode.
+    pub fn demo_key_login(&mut self) {
+        if let Dlg::Ssh(f) = &mut self.current {
+            f.use_key = true;
+            f.host = "10.20.0.5".into();
+            f.user = "admin".into();
+            f.identity = "~/.ssh/id_ed25519".into();
+        }
+    }
+
     fn load_ssh(f: &mut SshForm, store: &ProfileStore, name: &str) {
         if let Some(p) = store.profiles.get(name) {
             f.profile = name.to_string();
@@ -140,7 +156,9 @@ impl Dialogs {
             f.port = p["port"].as_u64().unwrap_or(22).to_string();
             // a password is never stored in a profile, and must not leak from one profile to another
             f.password.clear();
+            f.passphrase.clear();
             f.identity = p["identity"].as_str().unwrap_or("").to_string();
+            f.use_key = !f.identity.trim().is_empty();
             f.gss = p["gss"].as_bool().unwrap_or(false);
             f.gss_editable = f.gss;
             f.term = p["term"].as_str().filter(|t| !t.is_empty()).unwrap_or("xterm").to_string();
@@ -223,26 +241,38 @@ impl Dialogs {
                         ui.label("Username");
                         ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(260.0));
                         ui.end_row();
-                        ui.label("Password");
-                        ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(260.0));
-                        ui.end_row();
                         ui.label("Port");
                         ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(80.0));
                         ui.end_row();
-                        ui.label("Key file");
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut f.identity).hint_text("Optional OpenSSH private key path").desired_width(184.0));
-                            if ui.button("Browse...").clicked() {
-                                let mut dlg = rfd::FileDialog::new().set_title("Choose an OpenSSH private key");
-                                if let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir()) {
-                                    dlg = dlg.set_directory(dir);
-                                }
-                                if let Some(p) = dlg.pick_file() {
-                                    f.identity = p.to_string_lossy().to_string();
-                                }
-                            }
+                        ui.label("Login method");
+                        egui::ComboBox::from_id_salt("ssh_method").selected_text(if f.use_key { "Private key" } else { "Password" }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut f.use_key, false, "Password");
+                            ui.selectable_value(&mut f.use_key, true, "Private key");
                         });
                         ui.end_row();
+                        if f.use_key {
+                            ui.label("Private key file");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut f.identity).hint_text("RSA, ECDSA, Ed25519 or legacy DSA (PEM)").desired_width(184.0));
+                                if ui.button("Browse…").clicked() {
+                                    let mut dlg = rfd::FileDialog::new().set_title("Select SSH private key");
+                                    if let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir()) {
+                                        dlg = dlg.set_directory(dir);
+                                    }
+                                    if let Some(p) = dlg.pick_file() {
+                                        f.identity = p.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Key passphrase");
+                            ui.add(egui::TextEdit::singleline(&mut f.passphrase).password(true).hint_text("Optional; never saved").desired_width(260.0));
+                            ui.end_row();
+                        } else {
+                            ui.label("Password");
+                            ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(260.0));
+                            ui.end_row();
+                        }
                         ui.label("GSSAPI");
                         ui.add_enabled(f.gss_editable, egui::Checkbox::new(&mut f.gss, "Kerberos unavailable in this SSH client"));
                         ui.end_row();
@@ -255,7 +285,7 @@ impl Dialogs {
                         ui.end_row();
                     });
                     ui.checkbox(&mut f.save, "Save/update profile");
-                    theme::hint(ui, "Leave the password empty to use your SSH agent or ~/.ssh keys. With a key file, the password unlocks an encrypted key. Passwords and keys are never saved.");
+                    theme::hint(ui, "Leave the password empty to use your SSH agent or ~/.ssh keys. Passwords and passphrases are never saved.");
                     ui.add_space(8.0);
                     let mut go = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !f.host.is_empty();
                     ui.horizontal(|ui| {
@@ -269,12 +299,21 @@ impl Dialogs {
                     if go {
                         if f.host.trim().is_empty() {
                             actions.push(Action::Error("Missing host".into(), "Enter the SSH host/IP.".into()));
+                        } else if let (Ok(port), Some(Err(msg))) = (f.port.trim().parse::<u16>(), f.use_key.then(|| crate::conn::check_private_key_file(&f.identity))) {
+                            let _ = port;
+                            actions.push(Action::Error("Private key required".into(), msg));
                         } else if let Ok(port) = f.port.trim().parse::<u16>() {
+                            let identity: String = if f.use_key { f.identity.trim().into() } else { String::new() };
                             if f.save {
                                 let name = if f.name.trim().is_empty() { f.host.trim().to_string() } else { f.name.trim().to_string() };
-                                actions.push(Action::SaveSshProfile { name, host: f.host.trim().into(), user: f.user.trim().into(), port, identity: f.identity.trim().into(), gss: f.gss, term: f.term.clone() });
+                                actions.push(Action::SaveSshProfile { name, host: f.host.trim().into(), user: f.user.trim().into(), port, identity: identity.clone(), gss: f.gss, term: f.term.clone() });
                             }
-                            actions.push(Action::Connect(ConnSpec::Ssh { host: f.host.trim().into(), username: f.user.trim().into(), password: f.password.clone(), port, look_for_keys: true, identity: f.identity.trim().into(), term: f.term.clone(), gss: f.gss }));
+                            // only the secret of the chosen method is used
+                            let password = if f.use_key { String::new() } else { f.password.clone() };
+                            let passphrase = if f.use_key { f.passphrase.clone() } else { String::new() };
+                            actions.push(Action::Connect(ConnSpec::Ssh { host: f.host.trim().into(), username: f.user.trim().into(), password, port, look_for_keys: true, identity, passphrase, term: f.term.clone(), gss: f.gss }));
+                            crate::conn::wipe(&mut f.password);
+                            crate::conn::wipe(&mut f.passphrase);
                             close = true;
                         } else {
                             actions.push(Action::Error("Invalid port".into(), "Port must be numeric.".into()));
@@ -691,14 +730,18 @@ impl Dialogs {
                 ui.label(&c.message);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add(theme::accent_button("Yes")).clicked() {
+                    if ui.add(theme::accent_button(&c.yes)).clicked() {
                         ans = Some(true);
                     }
-                    if ui.button("No").clicked() {
+                    if ui.button(&c.no).clicked() {
                         ans = Some(false);
                     }
                 });
             });
+            // Escape is the safe answer
+            if ans.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ans = Some(false);
+            }
             if let Some(a) = ans {
                 let c = self.confirms.pop_front().unwrap();
                 let _ = c.reply.send(a);

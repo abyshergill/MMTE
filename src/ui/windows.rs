@@ -53,12 +53,16 @@ pub struct SftpWin {
     new_folder: Option<String>,
     confirm_delete: Option<usize>,
     editor_tx: Sender<EditorEvent>,
+    name_filter: String,
+    size_filter: usize,
+    date_filter: usize,
+    sort: (sftp::SortColumn, bool),
 }
 
 impl SftpWin {
     fn new(editor_tx: Sender<EditorEvent>) -> Self {
         let (tx, rx) = unbounded();
-        Self { open: false, session: None, client: None, labels: vec!["Connecting...".into()], active_hop: 0, path: ".".into(), path_input: String::new(), entries: Vec::new(), error: None, selected: None, status: String::new(), rx, tx, hop_form: None, new_folder: None, confirm_delete: None, editor_tx }
+        Self { open: false, session: None, client: None, labels: vec!["Connecting...".into()], active_hop: 0, path: ".".into(), path_input: String::new(), entries: Vec::new(), error: None, selected: None, status: String::new(), rx, tx, hop_form: None, new_folder: None, confirm_delete: None, editor_tx, name_filter: String::new(), size_filter: 0, date_filter: 0, sort: (sftp::SortColumn::Name, true) }
     }
 
     fn start(&mut self, session: Arc<Session>, spec: HopSpec) {
@@ -115,19 +119,24 @@ impl SftpWin {
                     self.refresh();
                 }
                 SftpMsg::Listed { path, result } => {
+                    // after a hop switch the path is a placeholder until the new home is listed
+                    if self.path == "\u{0}" {
+                        self.path = path.clone();
+                    }
                     if path == self.path {
                         self.path_input = path;
                         self.selected = None;
                         match result {
-                            Ok(e) => {
-                                self.status = format!("{} items", e.len());
+                            Ok(mut e) => {
+                                sftp::sort_entries(&mut e, self.sort.0, self.sort.1);
                                 self.entries = e;
                                 self.error = None;
+                                self.status.clear();
                             }
                             Err(e) => {
                                 self.entries.clear();
+                                self.status = format!("Failed to open this folder: {e}");
                                 self.error = Some(e);
-                                self.status = "Error loading directory".into();
                             }
                         }
                     }
@@ -154,6 +163,27 @@ impl SftpWin {
         // the Listed message for a hop switch carries a path we have not set yet
     }
 
+    /// Screenshot helper: a listing without a server.
+    pub fn demo(&mut self) {
+        self.open = true;
+        self.labels = vec!["Hop 1: admin@10.20.0.5".into()];
+        self.path = "/home/admin".into();
+        self.path_input = self.path.clone();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let e = |name: &str, dir: bool, size: u64, perm: u32, age: u64| Entry { name: name.into(), is_dir: dir, size: Some(size), is_link: false, perm: Some(perm), mtime: Some(now - age) };
+        let mut entries = vec![
+            e("configs", true, 4096, 0o040755, 3 * 86_400),
+            e("logs", true, 4096, 0o040750, 3600),
+            e("backup-2026-11.tar.gz", false, 184_320_512, 0o100640, 20 * 86_400),
+            e("notes.txt", false, 812, 0o100644, 600),
+            e("router.cfg", false, 23_456, 0o100600, 2 * 86_400),
+            e("deploy.sh", false, 2_048, 0o100755, 45 * 86_400),
+        ];
+        sftp::sort_entries(&mut entries, self.sort.0, self.sort.1);
+        self.entries = entries;
+        self.client = None;
+    }
+
     fn selected_entry(&self) -> Option<&Entry> {
         self.selected.and_then(|i| self.entries.get(i))
     }
@@ -169,6 +199,7 @@ impl SftpWin {
         egui::Window::new(title).open(&mut open).default_size([940.0, 560.0]).show(ctx, |ui| {
             // hop bar
             ui.horizontal(|ui| {
+                ui.label("Connection");
                 let mut chosen = None;
                 egui::ComboBox::from_id_salt("sftp_hop").width(360.0).selected_text(self.labels.get(self.active_hop).cloned().unwrap_or_default()).show_ui(ui, |ui| {
                     for (i, l) in self.labels.iter().enumerate() {
@@ -184,7 +215,7 @@ impl SftpWin {
                         let _ = self.tx.send(SftpMsg::Hops(labels, active));
                     }
                 }
-                if ui.button("+ Add Jump Hop").clicked() {
+                if ui.add(theme::accent_button("\u{1F5A5} Add Jump Hop…")).on_hover_text("Connect to another server through the selected SSH hop").clicked() {
                     self.hop_form = Some(HopForm { port: "22".into(), ..Default::default() });
                 }
                 if ui.add(theme::danger_button("Remove Last Hop")).clicked() {
@@ -230,21 +261,88 @@ impl SftpWin {
                 }
             });
             self.do_action(action, editor);
-            // list
-            let mut open_idx: Option<usize> = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 26.0).show(ui, |ui| {
-                if let Some(e) = &self.error {
-                    ui.label(RichText::new(format!("\u{26A0}  Failed to open this folder: {e}")).color(theme::err()));
-                } else if self.entries.is_empty() {
-                    ui.label(RichText::new("(this folder is empty)").color(theme::mute()));
+            // filters
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.name_filter).hint_text("Filter by name…").desired_width(ui.available_width() - 330.0));
+                if !self.name_filter.is_empty() && ui.small_button("\u{2715}").on_hover_text("Clear").clicked() {
+                    self.name_filter.clear();
                 }
-                for (i, e) in self.entries.iter().enumerate() {
-                    let text = if e.is_dir { format!("\u{1F4C1}  {}", e.name) } else { format!("\u{1F4C4}  {}   ({} bytes)", e.name, e.size) };
-                    let r = ui.selectable_label(self.selected == Some(i), text);
-                    if r.clicked() {
+                egui::ComboBox::from_id_salt("sftp_size").width(150.0).selected_text(sftp::SIZE_FILTERS[self.size_filter].0).show_ui(ui, |ui| {
+                    for (i, f) in sftp::SIZE_FILTERS.iter().enumerate() {
+                        ui.selectable_value(&mut self.size_filter, i, f.0);
+                    }
+                });
+                egui::ComboBox::from_id_salt("sftp_date").width(130.0).selected_text(sftp::DATE_FILTERS[self.date_filter].0).show_ui(ui, |ui| {
+                    for (i, f) in sftp::DATE_FILTERS.iter().enumerate() {
+                        ui.selectable_value(&mut self.date_filter, i, f.0);
+                    }
+                });
+            });
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let (_, low, high) = sftp::SIZE_FILTERS[self.size_filter];
+            let days = sftp::DATE_FILTERS[self.date_filter].1;
+            let visible: Vec<usize> = (0..self.entries.len()).filter(|&i| sftp::matches(&self.entries[i], self.name_filter.trim(), (low, high), days, now)).collect();
+            // a hidden row cannot stay selected
+            if self.selected.is_some_and(|i| !visible.contains(&i)) {
+                self.selected = None;
+            }
+            if self.error.is_none() && (self.client.is_some() || !self.entries.is_empty()) && !self.status.starts_with("Loading") {
+                let total = self.entries.len();
+                let summary = if total == 0 { "This folder is empty".to_string() } else { format!("{} of {total} items", visible.len()) };
+                if self.status.is_empty() || self.status.ends_with(" items") || self.status == "This folder is empty" {
+                    self.status = summary;
+                }
+            }
+            // table
+            let mut open_idx: Option<usize> = None;
+            let row_h = 22.0;
+            let widths = [0.0f32, 110.0, 120.0, 170.0];
+            let full_w = ui.available_width();
+            let name_w = (full_w - widths[1] - widths[2] - widths[3] - 16.0).max(140.0);
+            let col_x = [0.0, name_w, name_w + widths[1], name_w + widths[1] + widths[2]];
+            let col_w = [name_w, widths[1], widths[2], widths[3]];
+            // header (click to sort; again to reverse)
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, row_h), egui::Sense::hover());
+            ui.painter().rect_filled(hdr, 0.0, theme::bg2());
+            let columns = [("Name", sftp::SortColumn::Name), ("Permissions", sftp::SortColumn::Permissions), ("Size (bytes)", sftp::SortColumn::Size), ("Modified (local time)", sftp::SortColumn::Modified)];
+            for (c, (label, key)) in columns.iter().enumerate() {
+                let r = egui::Rect::from_min_size(hdr.min + egui::vec2(col_x[c], 0.0), egui::vec2(col_w[c], row_h));
+                let resp = ui.interact(r, ui.scope_id().with(("sftp_hdr", c)), egui::Sense::click());
+                let arrow = if self.sort.0 == *key { if self.sort.1 { " \u{25B2}" } else { " \u{25BC}" } } else { "" };
+                let color = if resp.hovered() { theme::accent() } else { theme::dim() };
+                ui.painter().with_clip_rect(r).text(r.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, format!("{label}{arrow}"), egui::FontId::proportional(12.5), color);
+                if resp.clicked() {
+                    self.sort = if self.sort.0 == *key { (*key, !self.sort.1) } else { (*key, true) };
+                    let chosen = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
+                    sftp::sort_entries(&mut self.entries, self.sort.0, self.sort.1);
+                    self.selected = chosen.and_then(|n| self.entries.iter().position(|e| e.name == n));
+                }
+            }
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(format!("\u{26A0}  Failed to open this folder: {e}")).color(theme::err()));
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 26.0).show_rows(ui, row_h, visible.len(), |ui, range| {
+                for &i in &visible[range] {
+                    let e = &self.entries[i];
+                    let cells = sftp::describe(e);
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(full_w, row_h), egui::Sense::click());
+                    let selected = self.selected == Some(i);
+                    if selected {
+                        ui.painter().rect_filled(r, 3.0, theme::select());
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 3.0, theme::bg3());
+                    }
+                    for (c, text) in cells.iter().enumerate() {
+                        let cell = egui::Rect::from_min_size(r.min + egui::vec2(col_x[c], 0.0), egui::vec2(col_w[c] - 6.0, row_h));
+                        let shown = if c == 0 { format!("{}  {text}", if e.is_dir { "\u{1F4C1}" } else { "\u{1F4C4}" }) } else { text.clone() };
+                        let font = if c == 0 { egui::FontId::proportional(13.5) } else { egui::FontId::monospace(12.5) };
+                        let color = if c == 0 { theme::text() } else { theme::dim() };
+                        ui.painter().with_clip_rect(cell).text(cell.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, shown, font, color);
+                    }
+                    if resp.clicked() {
                         self.selected = Some(i);
                     }
-                    if r.double_clicked() {
+                    if resp.double_clicked() {
                         open_idx = Some(i);
                     }
                 }
@@ -454,7 +552,7 @@ impl SftpWin {
                     if let (Some(c), Ok(port)) = (self.client.clone(), form.port.trim().parse::<u16>()) {
                         self.status = format!("Connecting to {} ...", form.host);
                         let tx = self.tx.clone();
-                        let spec = HopSpec { host: form.host.trim().into(), port, username: form.user.trim().into(), password: form.password, identity: String::new() };
+                        let spec = HopSpec { host: form.host.trim().into(), port, username: form.user.trim().into(), password: form.password, identity: String::new(), passphrase: String::new() };
                         std::thread::spawn(move || {
                             let res = c.lock().add_hop(spec);
                             match res {
@@ -504,8 +602,8 @@ impl Extras {
         Self { ai: super::ai_panel::AiPanel::new(hub.clone()), hub, plugin_rx: None, editor, daw: Daw { open: false, suite: Suite::new() }, sftp, profiles_open: false, profile_tab: 0, profile_edit: None, sftp_cache: Arc::new(Mutex::new(HashMap::new())) }
     }
 
-    pub fn ai_menu(&mut self, ui: &mut egui::Ui) {
-        self.ai.menu(ui);
+    pub fn ai_menu(&mut self, ui: &mut egui::Ui, extra: &mut dyn FnMut(&mut egui::Ui)) {
+        self.ai.menu(ui, extra);
     }
 
     pub fn right_panel(&mut self, ui: &mut egui::Ui, hub: &Arc<Hub>) {
@@ -518,7 +616,7 @@ impl Extras {
 
     fn spec_for(session: &Session) -> Option<HopSpec> {
         match session.spec.lock().clone() {
-            Some(ConnSpec::Ssh { host, username, password, port, identity, .. }) if session.conn_kind() == "SSH" => Some(HopSpec { host, port, username, password, identity }),
+            Some(ConnSpec::Ssh { host, username, password, port, identity, passphrase, .. }) if session.conn_kind() == "SSH" => Some(HopSpec { host, port, username, password, identity, passphrase }),
             _ => None,
         }
     }

@@ -73,14 +73,14 @@ pub fn free_port() -> u16 {
 }
 
 fn hop(port: u16) -> HopSpec {
-    HopSpec { host: "127.0.0.1".into(), port, username: "tester".into(), password: "secret".into(), identity: String::new() }
+    HopSpec { host: "127.0.0.1".into(), port, username: "tester".into(), password: "secret".into(), identity: String::new(), passphrase: String::new() }
 }
 
 #[test]
 fn ssh_shell_session_works() {
     let Some(srv) = start_server(free_port(), "shell") else { return };
     let s = Session::new(1, "ssh", true);
-    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
+    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }).unwrap();
     assert!(s.is_connected());
     assert_eq!(s.conn_kind(), "SSH");
     assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap(), "no prompt: {}", s.buf.lock());
@@ -116,7 +116,7 @@ fn ssh_shell_session_works() {
 fn ssh_wrong_password_fails_cleanly() {
     let Some(srv) = start_server(free_port(), "auth") else { return };
     let s = Session::new(1, "ssh", true);
-    let err = s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "nope".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap_err();
+    let err = s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "nope".into(), port: srv.port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }).unwrap_err();
     assert!(err.contains("authentication failed"), "{err}");
     assert!(!s.is_connected());
     assert!(s.buf.lock().contains("[Connection failed"));
@@ -132,7 +132,8 @@ fn sftp_operations() {
     assert_eq!(c.read_file("/docs/a.txt").unwrap(), b"hello sftp");
     let list = c.list("/docs").unwrap();
     assert_eq!(list.len(), 1);
-    assert!(!list[0].is_dir && list[0].size == 10);
+    assert!(!list[0].is_dir && list[0].size == Some(10));
+    assert!(list[0].perm.is_some() && list[0].mtime.is_some());
     c.rename("/docs/a.txt", "/docs/b.txt").unwrap();
     assert!(c.exists("/docs/b.txt") && !c.exists("/docs/a.txt"));
     // folders: upload then download round trip
@@ -255,7 +256,7 @@ fn ai_editor_commands_open_the_builtin_editor() {
     let Some(srv) = start_server(free_port(), "aiedit") else { return };
     let (hub, rx) = crate::session::Hub::new();
     let s = hub.new_session(None);
-    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
+    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }).unwrap();
     assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
     s.clear_wait_buffer();
     hub.intercept_editors.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -284,7 +285,7 @@ fn host_key_is_verified_before_authentication() {
     use crate::hostkeys::TEST_ANSWER;
     let port = free_port();
     let Some(first) = start_server(port, "hk1") else { return };
-    let spec = || ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false };
+    let spec = || ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false };
 
     // unknown host, user says no: refused, and nothing is recorded
     TEST_ANSWER.with(|c| c.set(Some(false)));
@@ -314,17 +315,14 @@ fn host_key_is_verified_before_authentication() {
     drop(first);
     std::thread::sleep(std::time::Duration::from_millis(300));
     let Some(_impostor) = start_server_keep(port, "hk2") else { return };
-    TEST_ANSWER.with(|c| c.set(None)); // no one to ask: must be refused
+    // a changed key is blocked without asking: even a "yes" answer cannot replace it
+    TEST_ANSWER.with(|c| c.set(Some(true)));
     let s3 = Session::new(3, "hk", true);
     let err = s3.connect(spec()).unwrap_err();
-    assert!(err.contains("HOST KEY CHANGED"), "{err}");
+    assert!(err.contains(&format!("SSH host key changed for [127.0.0.1]:{port}. Connection blocked.")), "{err}");
     assert!(!s3.is_connected());
     // SFTP goes through the same check
-    assert!(SftpClient::open(hop(port)).err().unwrap_or_default().contains("HOST KEY CHANGED"));
-    // only an explicit yes replaces the saved key
-    TEST_ANSWER.with(|c| c.set(Some(true)));
-    s3.connect(spec()).unwrap();
-    s3.close();
+    assert!(SftpClient::open(hop(port)).err().unwrap_or_default().contains("host key changed"));
     TEST_ANSWER.with(|c| c.set(None));
 }
 
@@ -332,7 +330,7 @@ fn host_key_is_verified_before_authentication() {
 fn password_is_forgotten_after_disconnect() {
     let Some(srv) = start_server(free_port(), "pwclr") else { return };
     let s = Session::new(1, "pw", true);
-    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
+    s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }).unwrap();
     assert!(matches!(s.spec.lock().as_ref(), Some(ConnSpec::Ssh { password, .. }) if password == "secret"));
     assert!(!format!("{:?}", s.spec.lock()).contains("secret"));
     s.disconnect();
@@ -382,17 +380,21 @@ fn sftp_never_follows_symbolic_links_when_deleting_or_copying() {
 }
 
 fn keypair(tag: &str) -> Option<PathBuf> {
+    keypair_with(tag, "")
+}
+
+fn keypair_with(tag: &str, passphrase: &str) -> Option<PathBuf> {
     let dir = std::env::temp_dir().join(format!("mmte_key_{}_{}", tag, std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let key = dir.join("id_ed25519");
     let _ = std::fs::remove_file(&key);
     let _ = std::fs::remove_file(key.with_extension("pub"));
-    let ok = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success();
+    let ok = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", passphrase, "-f"]).arg(&key).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success();
     ok.then_some(key)
 }
 
 fn ssh_spec(port: u16, password: &str, identity: &str, term: &str) -> ConnSpec {
-    ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: password.into(), port, look_for_keys: false, identity: identity.into(), term: term.into(), gss: false }
+    ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: password.into(), port, look_for_keys: false, identity: identity.into(), passphrase: String::new(), term: term.into(), gss: false }
 }
 
 #[test]
@@ -409,7 +411,7 @@ fn ssh_key_file_and_terminal_type() {
     assert!(s.wait_for("vt100\r\nroot@ssh", 10.0, true).unwrap(), "{}", s.buf.lock());
     s.close();
     // SFTP for that terminal uses the same key
-    let c = SftpClient::open(HopSpec { host: "127.0.0.1".into(), port: srv.port, username: "tester".into(), password: String::new(), identity: key.to_string_lossy().to_string() }).unwrap();
+    let c = SftpClient::open(HopSpec { host: "127.0.0.1".into(), port: srv.port, username: "tester".into(), password: String::new(), identity: key.to_string_lossy().to_string(), passphrase: String::new() }).unwrap();
     assert!(c.list("/").is_ok());
     // a different key is refused
     let Some(other) = keypair("other") else { return };
@@ -495,4 +497,91 @@ fn telnet_tells_the_server_the_window_size() {
     assert!(last.starts_with(&[255, 251, 31, 255, 250, 31, 0, 80, 0, 24, 255, 240]), "{last:?}");
     assert!(last.windows(4).any(|w| w == [0, 120, 0, 40]), "{last:?}");
     s.close();
+}
+
+#[test]
+fn encrypted_key_uses_its_own_passphrase() {
+    let Some(key) = keypair_with("enc", "k3y-pass") else { return };
+    let Some(srv) = start_server_with_key(free_port(), "enckey", &key.with_extension("pub")) else { return };
+    let spec = |password: &str, passphrase: &str| ConnSpec::Ssh {
+        host: "127.0.0.1".into(),
+        username: "tester".into(),
+        password: password.into(),
+        port: srv.port,
+        look_for_keys: true,
+        identity: key.to_string_lossy().to_string(),
+        passphrase: passphrase.into(),
+        term: "xterm".into(),
+        gss: false,
+    };
+    // the passphrase unlocks the key
+    let s = Session::new(1, "enc", true);
+    s.connect(spec("", "k3y-pass")).unwrap();
+    assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
+    s.close();
+    // the session forgets the passphrase when the connection ends
+    if let Some(ConnSpec::Ssh { passphrase, password, .. }) = s.spec.lock().clone() {
+        assert!(passphrase.is_empty() && password.is_empty());
+    }
+    // a wrong passphrase fails, and the agent / ~/.ssh keys are not tried behind the user's back
+    let err = Session::new(2, "enc", true).connect(spec("", "wrong")).unwrap_err();
+    assert!(err.contains("authentication failed"), "{err}");
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
+fn debug_output_hides_secrets() {
+    let spec = ConnSpec::Ssh { host: "h".into(), username: "u".into(), password: "pw-123".into(), port: 22, look_for_keys: false, identity: "/k".into(), passphrase: "pp-456".into(), term: "xterm".into(), gss: false };
+    let text = format!("{spec:?}");
+    assert!(!text.contains("pw-123") && !text.contains("pp-456"), "{text}");
+    let hop = HopSpec { host: "h".into(), port: 22, username: "u".into(), password: "pw-123".into(), identity: String::new(), passphrase: "pp-456".into() };
+    let text = format!("{hop:?}");
+    assert!(!text.contains("pw-123") && !text.contains("pp-456"), "{text}");
+}
+
+#[test]
+fn key_file_check_rejects_public_halves_and_missing_files() {
+    let msg = "Select a readable private key file, not a .pub file.";
+    assert_eq!(crate::conn::check_private_key_file("").unwrap_err(), msg);
+    assert_eq!(crate::conn::check_private_key_file("/no/such/key").unwrap_err(), msg);
+    let Some(key) = keypair("chk") else { return };
+    assert_eq!(crate::conn::check_private_key_file(&key.with_extension("pub").to_string_lossy()).unwrap_err(), msg);
+    assert!(crate::conn::check_private_key_file(&key.to_string_lossy()).is_ok());
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_dsa_user_key_logs_in() {
+    use openssl::pkey::PKey;
+    // a 1024-bit DSA key in encrypted PEM form, as old devices and their admins still use
+    let dir = std::env::temp_dir().join(format!("mmte_dsa_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dsa = openssl::dsa::Dsa::generate(1024).unwrap();
+    let pem = dsa.private_key_to_pem_passphrase(openssl::symm::Cipher::aes_128_cbc(), b"dsa-pass").unwrap();
+    let key_path = dir.join("id_dsa");
+    std::fs::write(&key_path, &pem).unwrap();
+    let key = crate::dsa::load_dsa_pem(&key_path, "dsa-pass").unwrap().unwrap();
+    let pub_line = format!("ssh-dss {} test", crate::hostkeys::base64(&key.public_blob()));
+    std::fs::write(dir.join("id_dsa.pub"), pub_line).unwrap();
+    let _ = PKey::from_dsa(dsa);
+    let Some(srv) = start_server_with_key(free_port(), "dsa", &dir.join("id_dsa.pub")) else { return };
+    let spec = |pass: &str| ConnSpec::Ssh {
+        host: "127.0.0.1".into(),
+        username: "tester".into(),
+        password: String::new(),
+        port: srv.port,
+        look_for_keys: false,
+        identity: key_path.to_string_lossy().to_string(),
+        passphrase: pass.into(),
+        term: "xterm".into(),
+        gss: false,
+    };
+    let s = Session::new(1, "dsa", true);
+    s.connect(spec("dsa-pass")).unwrap();
+    assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
+    s.close();
+    let err = Session::new(2, "dsa", true).connect(spec("wrong")).unwrap_err();
+    assert!(err.contains("wrong passphrase"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
 }

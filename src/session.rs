@@ -146,6 +146,8 @@ pub struct Session {
     pub typed: Mutex<Typed>,
     lost_notified: AtomicBool,
     pub closed: AtomicBool,
+    /// Bumped whenever the connection is replaced or dropped (MCP sharing follows one connection).
+    pub conn_gen: AtomicU64,
 }
 
 struct SessionSink(std::sync::Weak<Session>);
@@ -197,6 +199,7 @@ impl Session {
             typed: Mutex::new(Typed::default()),
             lost_notified: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            conn_gen: AtomicU64::new(0),
         })
     }
 
@@ -342,6 +345,7 @@ impl Session {
                 *self.label.lock() = spec.label();
                 *self.spec.lock() = Some(spec);
                 *self.conn.lock() = Some(c);
+                self.conn_gen.fetch_add(1, Ordering::SeqCst);
                 self.lost_notified.store(false, Ordering::SeqCst);
                 Ok(())
             }
@@ -358,6 +362,7 @@ impl Session {
     pub fn disconnect(&self) {
         if let Some(c) = self.conn.lock().take() {
             c.close();
+            self.conn_gen.fetch_add(1, Ordering::SeqCst);
         }
         // the password is only kept while connected (SFTP reuses it)
         if let Some(sp) = self.spec.lock().as_mut() {
@@ -642,7 +647,8 @@ pub enum UiRequest {
     Input { prompt: String, secret: bool, reply: crossbeam_channel::Sender<String> },
     /// Playlist gate: reply is "EXTEND", "FORCE" or "ABORT".
     Gate { script: String, reason: String, tail: String, reply: crossbeam_channel::Sender<String> },
-    Confirm { title: String, message: String, reply: crossbeam_channel::Sender<bool> },
+    /// `yes` / `no`: button captions. Escape always answers `no`.
+    Confirm { title: String, message: String, yes: String, no: String, reply: crossbeam_channel::Sender<bool> },
     Info { title: String, message: String },
     /// Open files in the built-in editor over the session's SFTP (`wipe`: clear the shell's input line first).
     OpenRemote { session_id: u64, command: String, sudo: bool, files: Vec<String>, wipe: bool },
@@ -761,8 +767,13 @@ impl Hub {
     }
 
     pub fn confirm(&self, title: &str, message: &str) -> bool {
+        self.confirm_with(title, message, "Yes", "No")
+    }
+
+    /// Ask a question with custom button captions; blocks until the user answers.
+    pub fn confirm_with(&self, title: &str, message: &str, yes: &str, no: &str) -> bool {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        if self.ui_tx.send(UiRequest::Confirm { title: title.into(), message: message.into(), reply: tx }).is_err() {
+        if self.ui_tx.send(UiRequest::Confirm { title: title.into(), message: message.into(), yes: yes.into(), no: no.into(), reply: tx }).is_err() {
             return false;
         }
         request_repaint();

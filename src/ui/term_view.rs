@@ -13,7 +13,14 @@ pub struct TermUi {
     pub cell: Vec2,
     pub origin: Pos2,
     pub dragging: bool,
+    /// Fractional wheel movement not yet turned into whole lines.
+    pub wheel: crate::scrolling::WheelLines,
+    /// Dragging the history bar: pointer distance from the handle's top.
+    pub bar_grab: Option<f32>,
 }
+
+/// Width of the history scroll bar beside the terminal.
+pub const HISTORY_BAR: f32 = 14.0;
 
 pub struct TermResponse {
     pub response: egui::Response,
@@ -115,7 +122,10 @@ pub fn selected_text(session: &Session, sel: ((u16, u16), (u16, u16))) -> String
 
 pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egui::Id) -> TermResponse {
     let avail = ui.available_size();
-    let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    let (full, _) = ui.allocate_exact_size(avail, Sense::hover());
+    // the history bar is a separate strip on the right; the terminal never draws under it
+    let rect = Rect::from_min_max(full.min, Pos2::new(full.right() - HISTORY_BAR, full.bottom()));
+    let bar_rect = Rect::from_min_max(Pos2::new(rect.right(), full.top()), full.max);
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::term_bg());
@@ -129,16 +139,27 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
     session.resize(cols, rows);
     tui.origin = inner.min;
 
-    // mouse wheel scrolls history
-    if response.hovered() {
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        if dy.abs() > 0.5 {
-            let lines = ((dy / cell.y).round() as i64).clamp(-50, 50);
-            let mut t = session.term.lock();
-            let max = t.parser.screen().scrollback_len();
-            t.scroll = (t.scroll as i64 + lines).clamp(0, max as i64) as usize;
+    // mouse wheel / touchpad scrolls history; partial movement is kept, not rounded away
+    if response.hovered() || ui.rect_contains_pointer(bar_rect) {
+        let lines: i64 = ui.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.ctrl && !modifiers.command => match unit {
+                        egui::MouseWheelUnit::Point => tui.wheel.take(delta.y.round() as i64, 0, cell.y.round() as i64),
+                        egui::MouseWheelUnit::Line => tui.wheel.take(0, (delta.y * 40.0).round() as i64, 1),
+                        egui::MouseWheelUnit::Page => tui.wheel.take(0, (delta.y * rows as f32 * 40.0).round() as i64, 1),
+                    },
+                    _ => 0,
+                })
+                .sum()
+        });
+        if lines != 0 {
+            scroll_by(session, lines);
         }
     }
+    history_bar(ui, session, tui, bar_rect, id.with("history"), rows as usize);
 
     // mouse selection
     let to_cell = |p: Pos2| -> (u16, u16) {
@@ -338,6 +359,63 @@ pub fn show(ui: &mut egui::Ui, session: &Arc<Session>, tui: &mut TermUi, id: egu
         painter.galley(r.min + Vec2::new(6.0, 3.0), g, theme::warn());
     }
     TermResponse { response, rect }
+}
+
+/// Move the view `lines` into history (positive = older). Returns whether anything changed.
+pub fn scroll_by(session: &Session, lines: i64) -> bool {
+    let mut t = session.term.lock();
+    let max = t.parser.screen().scrollback_len();
+    let new = (t.scroll as i64 + lines).clamp(0, max as i64) as usize;
+    let changed = new != t.scroll;
+    t.scroll = new;
+    changed
+}
+
+/// The 14 px history bar: bottom = live output, drag or click to move through history.
+fn history_bar(ui: &mut egui::Ui, session: &Session, tui: &mut TermUi, bar: Rect, id: egui::Id, rows: usize) {
+    use crate::scrolling::{bar_handle, offset_for_handle};
+    let (length, offset) = {
+        let t = session.term.lock();
+        (t.parser.screen().scrollback_len(), t.scroll)
+    };
+    let painter = ui.painter_at(bar);
+    painter.rect_filled(bar, 0.0, theme::bg2());
+    let enabled = length > 0;
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let resp = ui.interact(bar, id, sense).on_hover_text("Scroll terminal history · bottom returns to live output");
+    if !enabled {
+        tui.bar_grab = None;
+        return;
+    }
+    let track = bar.height();
+    let (top, height) = bar_handle(track, length, rows, offset);
+    let handle = Rect::from_min_size(Pos2::new(bar.left() + 3.0, bar.top() + top), Vec2::new(bar.width() - 6.0, height));
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            tui.bar_grab = Some(if handle.contains(p) { p.y - handle.top() } else { height / 2.0 });
+        }
+    }
+    if resp.dragged() {
+        if let (Some(p), Some(grab)) = (resp.interact_pointer_pos(), tui.bar_grab) {
+            let target = offset_for_handle(track, length, rows, p.y - bar.top() - grab);
+            scroll_by(session, target as i64 - offset as i64);
+        }
+    }
+    if resp.drag_stopped() {
+        tui.bar_grab = None;
+    }
+    // a click on the track pages one screen toward the pointer
+    if resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            if p.y < handle.top() {
+                scroll_by(session, rows.max(1) as i64);
+            } else if p.y > handle.bottom() {
+                scroll_by(session, -(rows.max(1) as i64));
+            }
+        }
+    }
+    let hot = resp.hovered() || tui.bar_grab.is_some();
+    painter.rect_filled(handle, 4.0, if hot { theme::accent() } else { theme::mute() });
 }
 
 /// Blink phase: shown for 500 ms, hidden for 500 ms.

@@ -190,7 +190,7 @@ impl ScriptHost {
         let spec = if telnet {
             ConnSpec::Telnet { host, port: port.unwrap_or(23) }
         } else {
-            ConnSpec::Ssh { host, username: user, password: pass, port: port.unwrap_or(22), look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }
+            ConnSpec::Ssh { host, username: user, password: pass, port: port.unwrap_or(22), look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }
         };
         self.cur().connect(spec).map_err(ScriptError::Failed)?;
         self.cur().sleep_checkpoint(0.5)?;
@@ -387,6 +387,7 @@ impl ScriptHost {
                     port: v["port"].as_u64().unwrap_or(22) as u16,
                     look_for_keys: false,
                     identity: String::new(),
+                    passphrase: String::new(),
                     term: "xterm".into(),
                     gss: false,
                 };

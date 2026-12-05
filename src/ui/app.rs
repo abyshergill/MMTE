@@ -31,6 +31,7 @@ pub struct App {
     hook_daemon: Option<plugins::HookDaemon>,
     pub shot: Option<(PathBuf, u32)>,
     pub appearance_dlg: Option<AppearanceDlg>,
+    pub mcp: super::mcp_sharing::McpSharing,
     /// A paste the app asked for (Ctrl+Shift+V, menu); any other paste event is a plain Ctrl+V.
     expect_paste: bool,
     icon: Option<egui::TextureHandle>,
@@ -41,15 +42,8 @@ impl App {
         let app = Self::with_parts(&cc.egui_ctx, Settings::load(), ProfileStore::ssh(), ProfileStore::telnet(), plugins::plugin_dirs());
         // SSH host keys: ask the user before trusting a new or changed server
         let hub = app.hub.clone();
-        crate::hostkeys::set_prompt(Box::new(move |host, key_type, fingerprint, question| match question {
-            crate::hostkeys::Question::Unknown => hub.confirm(
-                "Unknown SSH host",
-                &format!("The identity of {host} is not known yet.\n\n{key_type} key fingerprint:\n{fingerprint}\n\nOnly continue if this matches the fingerprint of your server. Trust this host and connect?"),
-            ),
-            crate::hostkeys::Question::Changed => hub.confirm(
-                "WARNING: SSH host key changed",
-                &format!("The key of {host} is DIFFERENT from the one saved earlier.\nSomeone could be intercepting the connection (or the server was reinstalled).\n\nNew {key_type} key fingerprint:\n{fingerprint}\n\nAnswer No unless you are sure. Replace the saved key and connect?"),
-            ),
+        crate::hostkeys::set_prompt(Box::new(move |host, key_type, fingerprint| {
+            hub.confirm_with("Verify SSH server", &crate::hostkeys::first_use_message(host, key_type, fingerprint), "Trust and connect", "Cancel")
         }));
         app
     }
@@ -84,6 +78,7 @@ impl App {
             extras: super::windows::Extras::new(hub),
             hook_daemon: None,
             appearance_dlg: None,
+            mcp: super::mcp_sharing::McpSharing::new(),
             expect_paste: false,
             icon,
             shot: std::env::var("MMTE_SCREENSHOT").ok().map(|p| (PathBuf::from(p), 0)),
@@ -112,6 +107,12 @@ impl App {
             match w.as_str() {
                 "raw" => self.dialogs.open_raw(Default::default()),
                 "ssh" => self.dialogs.open_ssh(&self.ssh_profiles, None),
+                "sshkey" => {
+                    self.dialogs.open_ssh(&self.ssh_profiles, None);
+                    self.dialogs.demo_key_login();
+                }
+                "mcp" => self.mcp.setup_open = true,
+                "sftp" => self.extras.sftp.demo(),
                 "telnet" => self.dialogs.open_telnet(&self.telnet_profiles, None),
                 "serial" => self.dialogs.open_serial(),
                 "about" => self.dialogs.current = Dlg::About,
@@ -650,7 +651,7 @@ impl App {
                 UiRequest::Alert { message, reply } => self.dialogs.alerts.push_back(PendingAlert { message, reply }),
                 UiRequest::Input { prompt, secret, reply } => self.dialogs.inputs.push_back(PendingInput { secret, prompt, text: String::new(), reply, first: true }),
                 UiRequest::Gate { script, reason, tail, reply } => self.dialogs.gates.push_back(PendingGate { script, reason, tail, reply }),
-                UiRequest::Confirm { title, message, reply } => self.dialogs.confirms.push_back(PendingConfirm { title, message, reply }),
+                UiRequest::Confirm { title, message, yes, no, reply } => self.dialogs.confirms.push_back(PendingConfirm { title, message, yes, no, reply }),
                 UiRequest::Info { title, message } => self.dialogs.message(&title, &message),
                 UiRequest::OpenRemote { session_id, command, sudo, files, wipe } => {
                     if let Some(s) = self.hub.list().into_iter().find(|s| s.id == session_id) {
@@ -849,7 +850,10 @@ impl App {
                     ui.close();
                 }
             });
-            self.extras.ai_menu(ui);
+            {
+                let (mcp, hub) = (&mut self.mcp, &self.hub);
+                self.extras.ai_menu(ui, &mut |ui| mcp.menu(ui, hub));
+            }
             ui.menu_button("Plugins", |ui| {
                 let mut any = false;
                 for p in self.plugins.clone() {
@@ -1148,10 +1152,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_requests();
+        self.mcp.tick(&ctx, &self.hub);
+        if let Some((title, text)) = self.mcp.notice.take() {
+            self.dialogs.message(&title, &text);
+        }
         self.screenshot_hook(&ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(400));
 
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.mcp.stop();
             for s in self.hub.list() {
                 if s.recorder.lock().is_some() {
                     self.stop_macro(&s, false);
@@ -1190,7 +1199,7 @@ impl eframe::App for App {
                 if !self.sidebar && ui.add_sized([28.0, 28.0], egui::Button::new("\u{00BB}")).on_hover_text("Show the sidebar (Ctrl+B)").clicked() {
                     self.sidebar = true;
                 }
-                let header = cur.as_ref().map(|s| Self::status_text(s)).unwrap_or_else(|| "No terminal".into());
+                let header = cur.as_ref().map(|s| format!("{}  \u{00B7}  {}", Self::status_text(s), self.mcp.header(Some(s.id)))).unwrap_or_else(|| "No terminal".into());
                 ui.label(RichText::new(header).strong().size(14.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme_toggle(ui).clicked() {
@@ -1438,6 +1447,80 @@ mod tests {
             }
         });
         (port, got)
+    }
+
+    fn mcp_tick(app: &mut App, ctx: &egui::Context) {
+        let (mcp, hub) = (&mut app.mcp, &app.hub);
+        ctx.run_pass(egui::RawInput::default(), |ctx| mcp.tick(ctx, hub)).drop_without_applying_deltas();
+    }
+
+    fn mcp_request(req: serde_json::Value) -> std::thread::JoinHandle<Result<String, String>> {
+        std::thread::spawn(move || crate::mcp::endpoint().and_then(|ep| crate::mcp::connect(&ep)).and_then(|mut s| crate::mcp::call(&mut s, &req)))
+    }
+
+    fn wait_pending(app: &mut App, ctx: &egui::Context) {
+        let t = std::time::Instant::now();
+        while !app.mcp.pending() {
+            assert!(t.elapsed().as_secs() < 5, "no MCP request arrived");
+            mcp_tick(app, ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn mcp_sharing_needs_approval_and_follows_the_connection() {
+        let (mut app, ctx) = test_app();
+        // nothing connected: nothing to share
+        app.mcp.start(&app.hub, true);
+        assert!(app.mcp.notice.take().is_some());
+        assert_eq!(app.mcp.header(Some(1)), "MCP: OFF");
+        let (port, got) = device();
+        let s = connect(&mut app, port);
+        s.send("echo password=hunter2\r");
+        assert!(s.wait_for("hunter2", 5.0, true).unwrap());
+        app.mcp.start(&app.hub, true);
+        assert_eq!(app.mcp.header(Some(s.id)), "MCP: ON (read + diagnostics)");
+        assert!(app.mcp.header(Some(s.id + 99)).starts_with("MCP: OFF here \u{00B7} Sharing "));
+        // status needs no approval
+        assert!(mcp_request(serde_json::json!({"tool": "status"})).join().unwrap().unwrap().ends_with("Mode: read + approved diagnostics"));
+        // a screen excerpt waits for the operator; secrets are masked
+        let read = mcp_request(serde_json::json!({"tool": "read"}));
+        wait_pending(&mut app, &ctx);
+        // a second request while one is pending is turned away
+        let busy = mcp_request(serde_json::json!({"tool": "read"}));
+        let t = std::time::Instant::now();
+        while !busy.is_finished() && t.elapsed().as_secs() < 5 {
+            mcp_tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(busy.join().unwrap().unwrap_err(), "Another request is awaiting approval");
+        app.mcp.decide(&app.hub, true);
+        let text = read.join().unwrap().unwrap();
+        assert!(text.contains("root@dev:~#") && !text.contains("hunter2"), "{text}");
+        // Cancel answers "denied"
+        let denied = mcp_request(serde_json::json!({"tool": "read"}));
+        wait_pending(&mut app, &ctx);
+        app.mcp.decide(&app.hub, false);
+        assert_eq!(denied.join().unwrap().unwrap_err(), "Request denied or sharing stopped");
+        // an approved diagnostic types exactly the allowlisted command and Enter
+        let diag = mcp_request(serde_json::json!({"tool": "diagnostic", "diagnostic": "uptime"}));
+        wait_pending(&mut app, &ctx);
+        got.lock().clear();
+        app.mcp.decide(&app.hub, true);
+        assert_eq!(diag.join().unwrap().unwrap(), "Command sent. Request output separately to review the result.");
+        let t = std::time::Instant::now();
+        while !String::from_utf8_lossy(&got.lock()).contains("uptime\r") && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(String::from_utf8_lossy(&got.lock()), "uptime\r");
+        // a request still waiting when the connection goes away is answered "stopped"
+        let orphan = mcp_request(serde_json::json!({"tool": "read"}));
+        wait_pending(&mut app, &ctx);
+        s.disconnect();
+        mcp_tick(&mut app, &ctx);
+        assert_eq!(orphan.join().unwrap().unwrap_err(), "Request denied or sharing stopped");
+        assert_eq!(app.mcp.header(Some(s.id)), "MCP: OFF");
+        assert_eq!(mcp_request(serde_json::json!({"tool": "status"})).join().unwrap().unwrap_err(), crate::mcp::SHARING_OFF);
     }
 
     fn connect(app: &mut App, port: u16) -> Arc<Session> {
@@ -1689,7 +1772,7 @@ mod tests {
         std::fs::write(srv.root.join("conf.txt"), "hello\n").unwrap();
         let (mut app, ctx) = test_app();
         let s = app.current().unwrap();
-        s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }).unwrap();
+        s.connect(ConnSpec::Ssh { host: "127.0.0.1".into(), username: "tester".into(), password: "secret".into(), port: srv.port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }).unwrap();
         assert!(s.wait_for("root@ssh:~#", 10.0, true).unwrap());
         // off by default: vim runs in the terminal like any other command
         assert!(!app.settings.get_bool("intercept_editors", true));

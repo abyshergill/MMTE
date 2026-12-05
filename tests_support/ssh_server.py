@@ -12,6 +12,8 @@ import paramiko
 from paramiko import (SFTPAttributes, SFTPHandle, SFTPServer, SFTPServerInterface, ServerInterface)
 from paramiko.common import AUTH_FAILED, AUTH_SUCCESSFUL, OPEN_SUCCEEDED, OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
+if os.environ.get("MMTE_SSH_LOG"):
+    paramiko.util.log_to_file(os.environ["MMTE_SSH_LOG"])
 PORT = int(sys.argv[1])
 ROOT = os.path.abspath(sys.argv[2])
 HOST_KEY = paramiko.RSAKey.generate(2048)
@@ -20,6 +22,48 @@ AUTHORIZED = None
 if len(sys.argv) > 3:
     parts = open(sys.argv[3]).read().split()
     AUTHORIZED = (parts[0], parts[1])
+
+
+class LegacyDssVerifier(paramiko.PKey):
+    """Server-side ssh-dss public key (paramiko 5 dropped DSA): lets the tests check the app's
+    legacy DSA user authentication end to end. Verification only; never a host key."""
+
+    public_blob = None
+
+    def __init__(self, msg=None, data=None):
+        from cryptography.hazmat.primitives.asymmetric import dsa
+        if msg is None:
+            msg = paramiko.Message(data)
+        if msg.get_text() != "ssh-dss":
+            raise paramiko.SSHException("not an ssh-dss key")
+        p, q, g, y = (msg.get_mpint() for _ in range(4))
+        self.public = dsa.DSAPublicNumbers(y, dsa.DSAParameterNumbers(p, q, g)).public_key()
+        self.numbers = (p, q, g, y)
+
+    def get_name(self):
+        return "ssh-dss"
+
+    def asbytes(self):
+        m = paramiko.Message()
+        m.add_string("ssh-dss")
+        for n in self.numbers:
+            m.add_mpint(n)
+        return m.asbytes()
+
+    def verify_ssh_sig(self, data, msg):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        if msg.get_text() != "ssh-dss":
+            return False
+        sig = msg.get_binary()
+        if len(sig) != 40:
+            return False
+        der = encode_dss_signature(int.from_bytes(sig[:20], "big"), int.from_bytes(sig[20:], "big"))
+        try:
+            self.public.verify(der, data, hashes.SHA1())
+            return True
+        except Exception:
+            return False
 
 
 class Handle(SFTPHandle):
@@ -228,6 +272,10 @@ def pump(chan, dest):
 def serve_conn(client):
     t = paramiko.Transport(client)
     t.add_server_key(HOST_KEY)
+    if AUTHORIZED and AUTHORIZED[0] == "ssh-dss":
+        # accept legacy DSA user keys for this test server only
+        t._key_info = dict(t._key_info, **{"ssh-dss": LegacyDssVerifier})
+        t._preferred_pubkeys = tuple(t._preferred_pubkeys) + ("ssh-dss",)
     t.set_subsystem_handler("sftp", SFTPServer, Sftp)
     srv = Server()
     t.start_server(server=srv)

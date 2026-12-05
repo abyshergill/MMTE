@@ -204,7 +204,7 @@ impl ToolCtx<'_> {
                     if !p.is_empty() && !self.user_context.contains(&p) {
                         return "Error: SSH password was not present in the user's supplied details.".into();
                     }
-                    ConnSpec::Ssh { host: host.clone(), username: u, password: p, port: port as u16, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }
+                    ConnSpec::Ssh { host: host.clone(), username: u, password: p, port: port as u16, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }
                 } else {
                     ConnSpec::Telnet { host: host.clone(), port: port as u16 }
                 };
@@ -322,8 +322,8 @@ impl ToolCtx<'_> {
         if !self.user_context.contains(&local_v) || !self.user_context.contains(&remote_v) {
             return format!("Error: {} paths must be supplied by the user.", if upload { "upload" } else { "download" });
         }
-        let Some(ConnSpec::Ssh { host, username, password, port, identity, .. }) = s.spec.lock().clone() else { return "Error: no SSH details for this terminal.".into() };
-        let client = match crate::sftp::SftpClient::open(crate::sftp::HopSpec { host, port, username, password, identity }) {
+        let Some(ConnSpec::Ssh { host, username, password, port, identity, passphrase, .. }) = s.spec.lock().clone() else { return "Error: no SSH details for this terminal.".into() };
+        let client = match crate::sftp::SftpClient::open(crate::sftp::HopSpec { host, port, username, password, identity, passphrase }) {
             Ok(c) => c,
             Err(e) => return format!("SFTP {} failed on {}: {e}", if upload { "upload" } else { "download" }, s.name()),
         };
@@ -447,7 +447,7 @@ fn handle_management_request(shared: &Shared, query: &str, tx: &Sender<Event>) -
         } else {
             hub.select(&session);
             let cs = if spec.protocol == "ssh" {
-                ConnSpec::Ssh { host: spec.host.clone(), username: spec.username.clone(), password: spec.password.clone(), port: spec.port, look_for_keys: false, identity: String::new(), term: "xterm".into(), gss: false }
+                ConnSpec::Ssh { host: spec.host.clone(), username: spec.username.clone(), password: spec.password.clone(), port: spec.port, look_for_keys: false, identity: String::new(), passphrase: String::new(), term: "xterm".into(), gss: false }
             } else {
                 ConnSpec::Telnet { host: spec.host.clone(), port: spec.port }
             };

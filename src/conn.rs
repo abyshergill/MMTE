@@ -11,9 +11,11 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub enum ConnSpec {
-    /// `identity`: optional OpenSSH private key file; `term`: TERM sent to the server (xterm /
-    /// vt100); `gss`: Kerberos requested by an older profile (not available in this SSH client).
-    Ssh { host: String, username: String, password: String, port: u16, look_for_keys: bool, identity: String, term: String, gss: bool },
+    /// `identity`: optional private key file and `passphrase` the key's passphrase (never saved);
+    /// `term`: TERM sent to the server (xterm / vt100); `gss`: Kerberos requested by an older
+    /// profile (not available in this SSH client). `look_for_keys`: also try the agent and the
+    /// default keys in ~/.ssh (only used when neither a password nor a key file is given).
+    Ssh { host: String, username: String, password: String, port: u16, look_for_keys: bool, identity: String, passphrase: String, term: String, gss: bool },
     Telnet { host: String, port: u16 },
     /// Plain TCP console: no Telnet negotiation and no encryption.
     Raw { host: String, port: u16 },
@@ -24,7 +26,7 @@ pub enum ConnSpec {
 impl std::fmt::Debug for ConnSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConnSpec::Ssh { host, username, port, .. } => write!(f, "Ssh {{ host: {host:?}, username: {username:?}, port: {port}, password: <redacted> }}"),
+            ConnSpec::Ssh { host, username, port, .. } => write!(f, "Ssh {{ host: {host:?}, username: {username:?}, port: {port}, password: <redacted>, passphrase: <redacted> }}"),
             ConnSpec::Telnet { host, port } => write!(f, "Telnet {{ host: {host:?}, port: {port} }}"),
             ConnSpec::Raw { host, port } => write!(f, "Raw {{ host: {host:?}, port: {port} }}"),
             ConnSpec::Serial { port, baud, .. } => write!(f, "Serial {{ port: {port:?}, baud: {baud} }}"),
@@ -32,13 +34,31 @@ impl std::fmt::Debug for ConnSpec {
     }
 }
 
+/// Overwrite a secret before dropping it so the old bytes do not linger in the allocation.
+pub fn wipe(secret: &mut String) {
+    unsafe { secret.as_bytes_mut().fill(0) };
+    secret.clear();
+}
+
+/// Credentials for one SSH login.
+#[derive(Clone, Copy)]
+pub struct SshLogin<'a> {
+    pub username: &'a str,
+    pub password: &'a str,
+    /// Private key file (empty: none).
+    pub identity: &'a str,
+    /// Unlocks `identity`.
+    pub passphrase: &'a str,
+    /// Try the agent and ~/.ssh default keys when no password and no key file were given.
+    pub look_for_keys: bool,
+}
+
 impl ConnSpec {
-    /// Forget the password (called when the connection ends).
+    /// Forget the password and key passphrase (called when the connection ends).
     pub fn clear_secret(&mut self) {
-        if let ConnSpec::Ssh { password, .. } = self {
-            // overwrite before dropping so the old bytes do not linger in the allocation
-            unsafe { password.as_bytes_mut().fill(0) };
-            password.clear();
+        if let ConnSpec::Ssh { password, passphrase, .. } = self {
+            wipe(password);
+            wipe(passphrase);
         }
     }
 
@@ -127,13 +147,13 @@ pub fn connect(spec: ConnSpec, sink: Arc<dyn Sink>, cols: u16, rows: u16) -> Res
     let (tx, rx) = unbounded::<Cmd>();
     let alive = Arc::new(AtomicBool::new(true));
     match spec.clone() {
-        ConnSpec::Ssh { host, username, password, port, look_for_keys, identity, term, gss } => {
+        ConnSpec::Ssh { host, username, password, port, look_for_keys, identity, passphrase, term, gss } => {
             if gss {
                 // libssh2 has no GSSAPI: say so before any network traffic
                 return Err("Kerberos is unavailable in this SSH client. To use a password or key, clear Kerberos in the SSH profile.".into());
             }
             sink.message(&format!("\r\n[SSH connecting to {host}:{port} as {username}]\r\n"));
-            let (sess, mut channel) = ssh_open(&host, port, &username, &password, &identity, look_for_keys, &term, cols, rows)?;
+            let (sess, mut channel) = ssh_open(&host, port, SshLogin { username: &username, password: &password, identity: &identity, passphrase: &passphrase, look_for_keys }, &term, cols, rows)?;
             sink.message("\r\n[SSH connected with interactive PTY]\r\n");
             let alive2 = alive.clone();
             std::thread::spawn(move || {
@@ -313,19 +333,8 @@ fn tcp_session(host: &str, port: u16, telnet: bool, sink: Arc<dyn Sink>, rx: cro
 }
 
 /// Open an SSH session with an interactive shell on a PTY (non-blocking afterwards).
-#[allow(clippy::too_many_arguments)]
-fn ssh_open(
-    host: &str,
-    port: u16,
-    username: &str,
-    password: &str,
-    identity: &str,
-    look_for_keys: bool,
-    term: &str,
-    cols: u16,
-    rows: u16,
-) -> Result<(ssh2::Session, ssh2::Channel), String> {
-    let sess = ssh_session(host, port, username, password, identity, look_for_keys)?;
+fn ssh_open(host: &str, port: u16, login: SshLogin<'_>, term: &str, cols: u16, rows: u16) -> Result<(ssh2::Session, ssh2::Channel), String> {
+    let sess = ssh_session(host, port, login)?;
     let mut channel = sess.channel_session().map_err(|e| e.to_string())?;
     let term = if term.trim().is_empty() { "xterm" } else { term.trim() };
     channel
@@ -337,10 +346,10 @@ fn ssh_open(
 }
 
 /// Authenticated blocking SSH session (also used for SFTP).
-pub fn ssh_session(host: &str, port: u16, username: &str, password: &str, identity: &str, look_for_keys: bool) -> Result<ssh2::Session, String> {
+pub fn ssh_session(host: &str, port: u16, login: SshLogin<'_>) -> Result<ssh2::Session, String> {
     let addr = (host, port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or("host not found")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
-    ssh_session_over(tcp, host, port, username, password, identity, look_for_keys)
+    ssh_session_over(tcp, host, port, login)
 }
 
 /// `~/` at the start of a key path means the home folder.
@@ -353,7 +362,8 @@ pub fn expand_home(path: &str) -> std::path::PathBuf {
 
 /// Same as [`ssh_session`] but over an already connected stream (used for jump hops).
 /// `host` / `port` name the real server (not the loopback tunnel end) so its host key can be verified.
-pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, password: &str, identity: &str, look_for_keys: bool) -> Result<ssh2::Session, String> {
+pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, login: SshLogin<'_>) -> Result<ssh2::Session, String> {
+    let SshLogin { username, password, identity, passphrase, look_for_keys } = login;
     tcp.set_nodelay(true).ok();
     let mut sess = ssh2::Session::new().map_err(|e| e.to_string())?;
     sess.set_tcp_stream(tcp);
@@ -363,15 +373,26 @@ pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, p
     crate::hostkeys::verify(&sess, host, port)?;
     let user = if username.is_empty() { std::env::var("USER").unwrap_or_default() } else { username.to_string() };
     let mut last_err = String::from("authentication failed");
-    // 1. the key file chosen in the profile (the password, if any, unlocks an encrypted key)
-    if !identity.trim().is_empty() {
-        let key = expand_home(identity.trim());
+    // 1. the key file chosen in the profile, unlocked by its own passphrase
+    let identity = identity.trim();
+    if !identity.is_empty() {
+        let key = expand_home(identity);
         if !key.is_file() {
             return Err(format!("SSH key file not found: {}", key.display()));
         }
-        let passphrase = if password.is_empty() { None } else { Some(password) };
-        if let Err(e) = sess.userauth_pubkey_file(&user, None, &key, passphrase) {
-            last_err = format!("key {}: {e}", key.display());
+        match crate::dsa::load_dsa_pem(&key, passphrase)? {
+            // legacy ssh-dss key: libssh2 has no DSA, so it is signed here
+            Some(dsa) => {
+                if let Err(e) = crate::dsa::userauth(&sess, &user, &dsa) {
+                    last_err = format!("key {}: {e}", key.display());
+                }
+            }
+            None => {
+                let pass = if passphrase.is_empty() { None } else { Some(passphrase) };
+                if let Err(e) = sess.userauth_pubkey_file(&user, None, &key, pass) {
+                    last_err = format!("key {}: {e}", key.display());
+                }
+            }
         }
     }
     // 2. the password
@@ -393,13 +414,14 @@ pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, p
             if sess.userauth_keyboard_interactive(&user, &mut P(password.to_string())).is_ok() {}
         }
     }
-    if !sess.authenticated() && (look_for_keys || password.is_empty()) {
+    // 3. agent and default keys, only when the user gave neither a password nor a key
+    if !sess.authenticated() && look_for_keys && password.is_empty() && identity.is_empty() {
         if sess.userauth_agent(&user).is_ok() && sess.authenticated() {
             // agent worked
         } else if let Some(home) = dirs::home_dir() {
             for name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
                 let key = home.join(".ssh").join(name);
-                if key.exists() && sess.userauth_pubkey_file(&user, None, &key, if password.is_empty() { None } else { Some(password) }).is_ok() && sess.authenticated() {
+                if key.exists() && sess.userauth_pubkey_file(&user, None, &key, None).is_ok() && sess.authenticated() {
                     break;
                 }
             }
@@ -410,6 +432,20 @@ pub fn ssh_session_over(tcp: TcpStream, host: &str, port: u16, username: &str, p
     }
     sess.set_timeout(0);
     Ok(sess)
+}
+
+/// Check the key file chosen in the SSH dialog: a readable private key, not the `.pub` half.
+pub fn check_private_key_file(path: &str) -> Result<(), String> {
+    const MSG: &str = "Select a readable private key file, not a .pub file.";
+    let path = path.trim();
+    if path.is_empty() || path.to_ascii_lowercase().ends_with(".pub") {
+        return Err(MSG.into());
+    }
+    let p = expand_home(path);
+    if !p.is_file() || std::fs::File::open(&p).is_err() {
+        return Err(MSG.into());
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------------------

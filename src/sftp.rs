@@ -4,7 +4,7 @@
 //! SSH session to the previous hop and bridging it to a loopback listener. The SSH session used
 //! for SFTP then connects to that listener like any other TCP host.
 
-use crate::conn::{ssh_session, ssh_session_over};
+use crate::conn::{ssh_session, ssh_session_over, SshLogin};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -19,27 +19,141 @@ pub struct HopSpec {
     pub password: String,
     /// Optional private key file (the terminal's SSH key, so SFTP logs in the same way).
     pub identity: String,
+    /// Unlocks `identity`; never saved.
+    pub passphrase: String,
 }
 
 impl std::fmt::Debug for HopSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HopSpec {{ host: {:?}, port: {}, username: {:?}, password: <redacted> }}", self.host, self.port, self.username)
+        write!(f, "HopSpec {{ host: {:?}, port: {}, username: {:?}, password: <redacted>, passphrase: <redacted> }}", self.host, self.port, self.username)
     }
 }
 
 impl HopSpec {
+    fn login(&self) -> SshLogin<'_> {
+        SshLogin { username: &self.username, password: &self.password, identity: &self.identity, passphrase: &self.passphrase, look_for_keys: true }
+    }
+
     pub fn label(&self) -> String {
         if self.username.is_empty() { self.host.clone() } else { format!("{}@{}", self.username, self.host) }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
-    pub size: u64,
+    /// `None`: the server did not report it.
+    pub size: Option<u64>,
     /// The entry itself is a symbolic link (`is_dir` then describes its target).
     pub is_link: bool,
+    /// Full `st_mode` (type and permission bits).
+    pub perm: Option<u32>,
+    /// Modification time, seconds since the Unix epoch.
+    pub mtime: Option<u64>,
+}
+
+/// `ls -l` style mode string, like Python's `stat.filemode`.
+pub fn filemode(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o120000 => 'l',
+        0o140000 => 's',
+        0o100000 => '-',
+        0o060000 => 'b',
+        0o040000 => 'd',
+        0o020000 => 'c',
+        0o010000 => 'p',
+        _ => '-',
+    };
+    let bit = |m: u32, c: char| if mode & m != 0 { c } else { '-' };
+    let special = |x: u32, s: u32, on: char, off: char| match (mode & x != 0, mode & s != 0) {
+        (true, true) => on,
+        (false, true) => off,
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let mut out = String::with_capacity(10);
+    out.push(kind);
+    out.push(bit(0o400, 'r'));
+    out.push(bit(0o200, 'w'));
+    out.push(special(0o100, 0o4000, 's', 'S'));
+    out.push(bit(0o040, 'r'));
+    out.push(bit(0o020, 'w'));
+    out.push(special(0o010, 0o2000, 's', 'S'));
+    out.push(bit(0o004, 'r'));
+    out.push(bit(0o002, 'w'));
+    out.push(special(0o001, 0o1000, 't', 'T'));
+    out
+}
+
+/// `1234567` -> `1,234,567`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Table cells for one entry: name, permissions, size (bytes), modified (local time).
+/// Missing attributes show as an em dash.
+pub fn describe(e: &Entry) -> [String; 4] {
+    use chrono::TimeZone;
+    let dash = || "\u{2014}".to_string();
+    let modified = e
+        .mtime
+        .and_then(|t| chrono::Local.timestamp_opt(t as i64, 0).single())
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(dash);
+    [e.name.clone(), e.perm.map(filemode).unwrap_or_else(dash), e.size.map(thousands).unwrap_or_else(dash), modified]
+}
+
+/// Size filter choices: label and `[low, high)` bounds in bytes.
+pub const SIZE_FILTERS: [(&str, Option<u64>, Option<u64>); 5] = [
+    ("Any size", None, None),
+    ("Under 1 KiB", None, Some(1024)),
+    ("1 KiB to <1 MiB", Some(1024), Some(1 << 20)),
+    ("1 MiB to <100 MiB", Some(1 << 20), Some(100 << 20)),
+    ("100 MiB or more", Some(100 << 20), None),
+];
+
+/// Date filter choices: label and the number of days back.
+pub const DATE_FILTERS: [(&str, Option<u64>); 4] = [("Any date", None), ("Last 24 hours", Some(1)), ("Last 7 days", Some(7)), ("Last 30 days", Some(30))];
+
+/// Does `e` pass the filters? A filter that is set fails entries missing that attribute.
+pub fn matches(e: &Entry, name: &str, size: (Option<u64>, Option<u64>), days: Option<u64>, now: u64) -> bool {
+    let (low, high) = size;
+    e.name.to_lowercase().contains(&name.to_lowercase())
+        && low.is_none_or(|l| e.size.is_some_and(|s| s >= l))
+        && high.is_none_or(|h| e.size.is_some_and(|s| s < h))
+        && days.is_none_or(|d| e.mtime.is_some_and(|m| now.saturating_sub(d * 86_400) <= m && m <= now))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Permissions,
+    Size,
+    Modified,
+}
+
+/// Sort like the Python browser: text columns case-insensitively, size / date numerically
+/// with unknown values first.
+pub fn sort_entries(entries: &mut [Entry], column: SortColumn, ascending: bool) {
+    entries.sort_by(|a, b| {
+        let o = match column {
+            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortColumn::Permissions => describe(a)[1].to_lowercase().cmp(&describe(b)[1].to_lowercase()),
+            SortColumn::Size => a.size.cmp(&b.size),
+            SortColumn::Modified => a.mtime.cmp(&b.mtime),
+        };
+        if ascending { o } else { o.reverse() }
+    });
 }
 
 /// Recursion limit for folder transfers and deletes.
@@ -68,9 +182,8 @@ pub struct SftpClient {
 /// Open an authenticated SSH session to the last hop of `chain`.
 fn connect_chain(chain: &[HopSpec]) -> Result<ssh2::Session, String> {
     let last = chain.last().ok_or("no hops")?;
-    let look = last.password.is_empty();
     if chain.len() == 1 {
-        return ssh_session(&last.host, last.port, &last.username, &last.password, &last.identity, look);
+        return ssh_session(&last.host, last.port, last.login());
     }
     // dedicated session to the previous hop, used only to carry this tunnel
     let tunnel_sess = connect_chain(&chain[..chain.len() - 1])?;
@@ -82,7 +195,7 @@ fn connect_chain(chain: &[HopSpec]) -> Result<ssh2::Session, String> {
         pump(tunnel_sess, channel, stream);
     });
     let tcp = TcpStream::connect(("127.0.0.1", local_port)).map_err(|e| e.to_string())?;
-    ssh_session_over(tcp, &last.host, last.port, &last.username, &last.password, &last.identity, look)
+    ssh_session_over(tcp, &last.host, last.port, last.login())
 }
 
 /// Copy bytes both ways between a TCP stream and an SSH channel until either side closes.
@@ -204,7 +317,7 @@ impl SftpClient {
                         is_dir = real.is_dir();
                     }
                 }
-                Some(Entry { name, is_dir, size: st.size.unwrap_or(0), is_link })
+                Some(Entry { name, is_dir, size: st.size, is_link, perm: st.perm, mtime: st.mtime })
             })
             .collect();
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -360,6 +473,71 @@ pub fn parent_remote(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    fn entry(name: &str, size: Option<u64>, mtime: Option<u64>) -> Entry {
+        Entry { name: name.into(), size, mtime, ..Default::default() }
+    }
+
+    #[test]
+    fn filemode_matches_python() {
+        assert_eq!(filemode(0o100644), "-rw-r--r--");
+        assert_eq!(filemode(0o040755), "drwxr-xr-x");
+        assert_eq!(filemode(0o120777), "lrwxrwxrwx");
+        assert_eq!(filemode(0o104755), "-rwsr-xr-x");
+        assert_eq!(filemode(0o102644), "-rw-r-Sr--");
+        assert_eq!(filemode(0o041777), "drwxrwxrwt");
+        assert_eq!(filemode(0o041776), "drwxrwxrwT");
+    }
+
+    #[test]
+    fn describe_formats_and_dashes() {
+        let e = Entry { name: "a.txt".into(), size: Some(1234567), perm: Some(0o100600), ..Default::default() };
+        let d = describe(&e);
+        assert_eq!(d[0], "a.txt");
+        assert_eq!(d[1], "-rw-------");
+        assert_eq!(d[2], "1,234,567");
+        assert_eq!(d[3], "\u{2014}");
+        let none = describe(&entry("x", None, None));
+        assert_eq!(none[1], "\u{2014}");
+        assert_eq!(none[2], "\u{2014}");
+        let dated = describe(&entry("x", Some(0), Some(1_700_000_000)));
+        assert_eq!(dated[3].len(), "2023-11-14 22:13:20".len());
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+    }
+
+    #[test]
+    fn filters_match_python_semantics() {
+        let now = 1_000_000_000u64;
+        let e = entry("Report.TXT", Some(1024), Some(now - 3600));
+        assert!(matches(&e, "report", (None, None), None, now));
+        assert!(!matches(&e, "zzz", (None, None), None, now));
+        // [low, high)
+        assert!(matches(&e, "", (Some(1024), Some(1 << 20)), None, now));
+        assert!(!matches(&e, "", (None, Some(1024)), None, now));
+        assert!(matches(&e, "", (None, None), Some(1), now));
+        assert!(!matches(&entry("old", Some(1), Some(now - 2 * 86_400)), "", (None, None), Some(1), now));
+        // in the future: not "in the last day"
+        assert!(!matches(&entry("f", Some(1), Some(now + 10)), "", (None, None), Some(1), now));
+        // a set filter fails entries missing that attribute
+        assert!(!matches(&entry("m", None, None), "", (Some(0), None), None, now));
+        assert!(!matches(&entry("m", None, None), "", (None, None), Some(30), now));
+        assert!(matches(&entry("m", None, None), "", (None, None), None, now));
+        assert_eq!(SIZE_FILTERS.map(|f| f.0), ["Any size", "Under 1 KiB", "1 KiB to <1 MiB", "1 MiB to <100 MiB", "100 MiB or more"]);
+        assert_eq!(DATE_FILTERS.map(|f| f.0), ["Any date", "Last 24 hours", "Last 7 days", "Last 30 days"]);
+    }
+
+    #[test]
+    fn sorting_puts_unknown_first_and_ignores_case() {
+        let mut v = vec![entry("b", Some(5), Some(9)), entry("A", None, None), entry("c", Some(1), Some(3))];
+        sort_entries(&mut v, SortColumn::Size, true);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "c", "b"]);
+        sort_entries(&mut v, SortColumn::Name, true);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["A", "b", "c"]);
+        sort_entries(&mut v, SortColumn::Modified, false);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b", "c", "A"]);
+    }
     use super::*;
 
     #[test]
