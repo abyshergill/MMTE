@@ -12,7 +12,10 @@ class HeaderTests(unittest.TestCase):
     def test_modes(self):
         s = object()
         self.assertEqual(sharing_label(s, s), 'MCP: ON (read only)')
-        self.assertEqual(sharing_label(s, s, True), 'MCP: ON (read + diagnostics)')
+        self.assertEqual(sharing_label(s, s, True), 'MCP: ON (read + commands)')
+        self.assertEqual(sharing_label(s, s, True, True, True), 'MCP: ON (read + commands · auto: reads, commands)')
+        # automatic commands mean nothing while sharing is read-only
+        self.assertEqual(sharing_label(s, s, False, False, True), 'MCP: ON (read only)')
 
     def test_other_tab(self):
         self.assertIn('OFF here · Sharing Bench A', sharing_label(object(), SimpleNamespace(name='Bench A')))

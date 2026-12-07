@@ -13,4 +13,4 @@ class StdioDiscovery(unittest.IsolatedAsyncioTestCase):
         config = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).resolve().parents[1]/'mmte_mcp.py')])
         async with stdio_client(config) as (r,w), ClientSession(r,w) as client:
             await client.initialize()
-            self.assertEqual({t.name for t in (await client.list_tools()).tools}, {'mmte_status','mmte_read_output','mmte_request_diagnostic'})
+            self.assertEqual({t.name for t in (await client.list_tools()).tools}, {'mmte_status','mmte_read_output','mmte_request_diagnostic','mmte_run_command'})
