@@ -8,6 +8,10 @@ use std::path::PathBuf;
 pub const APP_NAME: &str = "Modern Multi Terminal Emulator";
 
 pub fn config_dir() -> PathBuf {
+    // tests never read or rewrite the user's real settings, profiles or AI memories
+    #[cfg(test)]
+    let d = std::env::temp_dir().join(format!("mmte_test_config_{}", std::process::id()));
+    #[cfg(not(test))]
     let d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".modern_multi_terminal_emulator");
     let _ = fs::create_dir_all(&d);
     // the folder holds API keys, logs and known host keys: owner only
