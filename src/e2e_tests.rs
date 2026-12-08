@@ -102,8 +102,9 @@ fn ssh_shell_session_works() {
     let _ = std::fs::remove_file(log);
     s.send("exit\r");
     assert!(s.wait_for("logout", 10.0, true).unwrap());
+    // the connection is marked dead a moment before the closing handler relabels the session
     for _ in 0..50 {
-        if !s.is_connected() {
+        if !s.is_connected() && s.label() == "Disconnected" {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
