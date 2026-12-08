@@ -596,7 +596,7 @@ pub fn run_stdio_server() {
 // Client setup text
 // ----------------------------------------------------------------------------------------
 
-fn quote_posix(s: &str) -> String {
+pub fn quote_posix(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c)) {
         s.to_string()
     } else {

@@ -6,6 +6,7 @@ use super::theme;
 use crate::conn::ConnSpec;
 use crate::session::{Hub, Session};
 use crate::sftp::{self, Entry, HopSpec, SftpClient, SharedSftp};
+use crate::sftp_paging;
 use crate::suite::Suite;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, RichText};
@@ -21,7 +22,12 @@ use std::sync::Arc;
 
 enum SftpMsg {
     Connected { client: SharedSftp, home: String },
-    Listed { path: String, result: Result<Vec<Entry>, String> },
+    /// Home folder of a newly selected hop.
+    Home(String),
+    /// A page of the folder listing (`token` names the listing it belongs to).
+    Page { token: u64, delivery: sftp_paging::Delivery },
+    /// Search matches or disk usage for the results window.
+    Found { token: u64, delivery: sftp_paging::Delivery },
     Status(String),
     Refresh,
     Hops(Vec<String>, usize),
@@ -57,12 +63,34 @@ pub struct SftpWin {
     size_filter: usize,
     date_filter: usize,
     sort: (sftp::SortColumn, bool),
+    /// Pages of the current folder read so far, and the job reading them.
+    pages: sftp_paging::DirectoryPages,
+    task: Option<sftp_paging::Task>,
+    token: u64,
+    busy: bool,
+    page_error: bool,
+    search_text: String,
+    results: Option<ResultsWin>,
+    /// Separate from `token`: a search must not invalidate the folder listing.
+    results_token: u64,
+}
+
+/// "Search location" / "Linux disk usage" window.
+struct ResultsWin {
+    usage: bool,
+    found: Vec<sftp_paging::Row>,
+    lines: Vec<String>,
+    status: String,
+    done: bool,
+    waiting: bool,
+    task: Option<sftp_paging::Task>,
+    token: u64,
 }
 
 impl SftpWin {
     fn new(editor_tx: Sender<EditorEvent>) -> Self {
         let (tx, rx) = unbounded();
-        Self { open: false, session: None, client: None, labels: vec!["Connecting...".into()], active_hop: 0, path: ".".into(), path_input: String::new(), entries: Vec::new(), error: None, selected: None, status: String::new(), rx, tx, hop_form: None, new_folder: None, confirm_delete: None, editor_tx, name_filter: String::new(), size_filter: 0, date_filter: 0, sort: (sftp::SortColumn::Name, true) }
+        Self { open: false, session: None, client: None, labels: vec!["Connecting...".into()], active_hop: 0, path: ".".into(), path_input: String::new(), entries: Vec::new(), error: None, selected: None, status: String::new(), rx, tx, hop_form: None, new_folder: None, confirm_delete: None, editor_tx, name_filter: String::new(), size_filter: 0, date_filter: 0, sort: (sftp::SortColumn::Name, true), pages: Default::default(), task: None, token: 0, busy: false, page_error: false, search_text: String::new(), results: None, results_token: 0 }
     }
 
     fn start(&mut self, session: Arc<Session>, spec: HopSpec) {
@@ -87,16 +115,79 @@ impl SftpWin {
         });
     }
 
+    /// List the current folder, 20 entries at a time, on a channel of its own.
     fn refresh(&mut self) {
+        self.cancel_jobs();
+        self.entries.clear();
+        self.selected = None;
+        self.error = None;
+        self.path_input = self.path.clone();
         let Some(c) = self.client.clone() else { return };
-        let path = self.path.clone();
-        let tx = self.tx.clone();
-        self.status = "Loading...".into();
-        std::thread::spawn(move || {
-            let result = c.lock().list(&path);
-            let _ = tx.send(SftpMsg::Listed { path, result });
-            crate::session::request_repaint();
+        self.status = "Loading first 20…".into();
+        self.busy = true;
+        let sess = c.lock().session();
+        self.token += 1;
+        let (token, tx) = (self.token, self.tx.clone());
+        self.task = Some(sftp_paging::start(sess, self.path.clone(), sftp_paging::Job::List, move |delivery| {
+            let _ = tx.send(SftpMsg::Page { token, delivery });
+        }));
+    }
+
+    /// Stop the listing and any search / disk usage (folder change, hop change, window closed).
+    fn cancel_jobs(&mut self) {
+        self.task = None; // dropping a task cancels it
+        self.token += 1;
+        self.busy = false;
+        self.page_error = false;
+        self.pages = Default::default();
+        self.results = None;
+    }
+
+    fn show_page(&mut self) {
+        let mut e: Vec<Entry> = self.pages.rows().iter().map(|r| r.entry.clone()).collect();
+        sftp::sort_entries(&mut e, self.sort.0, self.sort.1);
+        self.entries = e;
+        self.selected = None;
+    }
+
+    fn turn_page(&mut self, delta: i64) {
+        if self.busy {
+            return;
+        }
+        let target = self.pages.index as i64 + delta;
+        if target >= 0 && self.pages.visit(target as usize) {
+            self.show_page();
+        } else if delta > 0 && !(self.pages.complete || self.page_error) {
+            if let Some(t) = &self.task {
+                self.busy = true;
+                t.more();
+            }
+        }
+    }
+
+    fn can_go_next(&self) -> bool {
+        !self.busy && !self.pages.loaded.is_empty() && (self.pages.index + 1 < self.pages.loaded.len() || !(self.pages.complete || self.page_error))
+    }
+
+    /// Open the search or disk-usage window for `path`.
+    fn start_results(&mut self, path: String, query: Option<String>) {
+        let Some(c) = self.client.clone() else {
+            self.status = "SFTP not ready".into();
+            return;
+        };
+        let usage = query.is_none();
+        let sess = c.lock().session();
+        self.results_token += 1;
+        let (token, tx) = (self.results_token, self.tx.clone());
+        let job = match query {
+            Some(q) => sftp_paging::Job::Search(q),
+            None => sftp_paging::Job::Usage,
+        };
+        let task = sftp_paging::start(sess, path.clone(), job, move |delivery| {
+            let _ = tx.send(SftpMsg::Found { token, delivery });
         });
+        let status = if usage { format!("Measuring {path}") } else { format!("Searching under {path}") };
+        self.results = Some(ResultsWin { usage, found: vec![], lines: vec![], status, done: false, waiting: true, task: Some(task), token });
     }
 
     fn spawn<F: FnOnce(&SftpClient, &Sender<SftpMsg>) + Send + 'static>(&self, f: F) {
@@ -118,27 +209,48 @@ impl SftpWin {
                     self.path = home;
                     self.refresh();
                 }
-                SftpMsg::Listed { path, result } => {
-                    // after a hop switch the path is a placeholder until the new home is listed
-                    if self.path == "\u{0}" {
-                        self.path = path.clone();
+                SftpMsg::Home(home) => {
+                    self.path = home;
+                    self.refresh();
+                }
+                SftpMsg::Page { token, delivery } => {
+                    if token != self.token {
+                        continue; // from a listing that was replaced
                     }
-                    if path == self.path {
-                        self.path_input = path;
-                        self.selected = None;
-                        match result {
-                            Ok(mut e) => {
-                                sftp::sort_entries(&mut e, self.sort.0, self.sort.1);
-                                self.entries = e;
-                                self.error = None;
-                                self.status.clear();
-                            }
-                            Err(e) => {
-                                self.entries.clear();
-                                self.status = format!("Failed to open this folder: {e}");
-                                self.error = Some(e);
+                    self.busy = false;
+                    self.page_error = delivery.note.is_some();
+                    match delivery.note {
+                        None => {
+                            self.pages.received(delivery.rows, delivery.done);
+                            self.show_page();
+                            self.status.clear();
+                        }
+                        Some(note) => {
+                            if self.pages.loaded.is_empty() {
+                                self.error = Some(note.trim_start_matches("Error: ").to_string());
+                                self.status = format!("Failed to open this folder: {}", note.trim_start_matches("Error: "));
+                            } else {
+                                self.status = note;
                             }
                         }
+                    }
+                }
+                SftpMsg::Found { token, delivery } => {
+                    let Some(r) = self.results.as_mut().filter(|r| r.token == token) else { continue };
+                    r.found.extend(delivery.rows);
+                    if r.usage {
+                        if let Some(n) = delivery.note.as_ref().filter(|n| !n.starts_with("Error:")) {
+                            r.lines.push(n.clone());
+                        }
+                    }
+                    r.done = delivery.done;
+                    r.waiting = false;
+                    r.status = match delivery.note {
+                        Some(n) => n,
+                        None => format!("{} matches \u{00B7} {}", r.found.len(), if delivery.done { "search complete" } else { "more available to check" }),
+                    };
+                    if r.done {
+                        r.task = None;
                     }
                 }
                 SftpMsg::Status(s) => self.status = s,
@@ -146,21 +258,20 @@ impl SftpWin {
                 SftpMsg::Hops(labels, active) => {
                     self.labels = labels;
                     self.active_hop = active;
-                    self.path = ".".into();
-                    // resolve "." on the new hop
+                    self.cancel_jobs();
+                    self.entries.clear();
+                    // resolve the home folder of the new hop, then list it
                     if let Some(c) = self.client.clone() {
                         let tx = self.tx.clone();
                         std::thread::spawn(move || {
                             let home = c.lock().realpath(".").unwrap_or_else(|_| "/".into());
-                            let _ = tx.send(SftpMsg::Listed { path: home.clone(), result: c.lock().list(&home) });
+                            let _ = tx.send(SftpMsg::Home(home));
                             crate::session::request_repaint();
                         });
-                        self.path = "\u{0}".into(); // placeholder until Listed arrives
                     }
                 }
             }
         }
-        // the Listed message for a hop switch carries a path we have not set yet
     }
 
     /// Screenshot helper: a listing without a server.
@@ -179,6 +290,8 @@ impl SftpWin {
             e("router.cfg", false, 23_456, 0o100600, 2 * 86_400),
             e("deploy.sh", false, 2_048, 0o100755, 45 * 86_400),
         ];
+        let rows = entries.iter().map(|e| sftp_paging::Row { entry: e.clone(), path: format!("/home/admin/{}", e.name) }).collect();
+        self.pages.received(rows, true);
         sftp::sort_entries(&mut entries, self.sort.0, self.sort.1);
         self.entries = entries;
         self.client = None;
@@ -190,7 +303,6 @@ impl SftpWin {
 
     fn show(&mut self, ctx: &egui::Context, editor: &mut Editor) {
         self.poll();
-        // a hop switch leaves the placeholder path; accept the next Listed
         if !self.open {
             return;
         }
@@ -278,18 +390,44 @@ impl SftpWin {
                     }
                 });
             });
+            // search below this folder / disk usage of the selected item
+            let mut search: Option<String> = None;
+            let mut usage = false;
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search_text).hint_text("Find file or folder under current path…").desired_width(ui.available_width() - 250.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Search location").clicked() || enter {
+                    search = Some(self.search_text.trim().to_string());
+                }
+                if ui.button("Disk usage…").on_hover_text("Run Linux du -sh for the selected item only").clicked() {
+                    usage = true;
+                }
+            });
+            match search {
+                Some(q) if q.is_empty() => self.status = "Enter a partial file or folder name to search.".into(),
+                Some(q) => self.start_results(self.path.clone(), Some(q)),
+                None => {}
+            }
+            if usage {
+                match self.selected_entry() {
+                    Some(e) => self.start_results(sftp::join_remote(&self.path, &e.name), None),
+                    None => self.status = "Select a file or directory to measure.".into(),
+                }
+            }
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let (_, low, high) = sftp::SIZE_FILTERS[self.size_filter];
             let days = sftp::DATE_FILTERS[self.date_filter].1;
-            let visible: Vec<usize> = (0..self.entries.len()).filter(|&i| sftp::matches(&self.entries[i], self.name_filter.trim(), (low, high), days, now)).collect();
+            // a size filter is about files: folders show no size and are hidden by it
+            let sized = low.is_some() || high.is_some();
+            let visible: Vec<usize> = (0..self.entries.len()).filter(|&i| sftp::matches(&self.entries[i], self.name_filter.trim(), (low, high), days, now) && !(sized && self.entries[i].is_dir)).collect();
             // a hidden row cannot stay selected
             if self.selected.is_some_and(|i| !visible.contains(&i)) {
                 self.selected = None;
             }
-            if self.error.is_none() && (self.client.is_some() || !self.entries.is_empty()) && !self.status.starts_with("Loading") {
+            if self.error.is_none() && (self.client.is_some() || !self.entries.is_empty()) && !self.busy && !self.status.starts_with("Loading") {
                 let total = self.entries.len();
-                let summary = if total == 0 { "This folder is empty".to_string() } else { format!("{} of {total} items", visible.len()) };
-                if self.status.is_empty() || self.status.ends_with(" items") || self.status == "This folder is empty" {
+                let summary = if total == 0 { "This folder is empty".to_string() } else { format!("{} of {total} entries on this page", visible.len()) };
+                if self.status.is_empty() || self.status.ends_with(" on this page") || self.status == "This folder is empty" {
                     self.status = summary;
                 }
             }
@@ -304,7 +442,7 @@ impl SftpWin {
             // header (click to sort; again to reverse)
             let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, row_h), egui::Sense::hover());
             ui.painter().rect_filled(hdr, 0.0, theme::bg2());
-            let columns = [("Name", sftp::SortColumn::Name), ("Permissions", sftp::SortColumn::Permissions), ("Size (bytes)", sftp::SortColumn::Size), ("Modified (local time)", sftp::SortColumn::Modified)];
+            let columns = [("Name", sftp::SortColumn::Name), ("Permissions", sftp::SortColumn::Permissions), ("File size", sftp::SortColumn::Size), ("Modified (local time)", sftp::SortColumn::Modified)];
             for (c, (label, key)) in columns.iter().enumerate() {
                 let r = egui::Rect::from_min_size(hdr.min + egui::vec2(col_x[c], 0.0), egui::vec2(col_w[c], row_h));
                 let resp = ui.interact(r, ui.scope_id().with(("sftp_hdr", c)), egui::Sense::click());
@@ -321,11 +459,22 @@ impl SftpWin {
             if let Some(e) = &self.error {
                 ui.label(RichText::new(format!("\u{26A0}  Failed to open this folder: {e}")).color(theme::err()));
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 26.0).show_rows(ui, row_h, visible.len(), |ui, range| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 58.0).show_rows(ui, row_h, visible.len(), |ui, range| {
                 for &i in &visible[range] {
                     let e = &self.entries[i];
-                    let cells = sftp::describe(e);
+                    let mut cells = sftp::describe(e);
+                    // folders: "—" (Disk usage measures them); files: a readable size
+                    cells[2] = match (e.is_dir, e.size) {
+                        (true, _) | (false, None) => "\u{2014}".to_string(),
+                        (false, Some(n)) => sftp_paging::human_size(n),
+                    };
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(full_w, row_h), egui::Sense::click());
+                    let over_size = resp.hover_pos().is_some_and(|p| p.x >= r.left() + col_x[2] && p.x < r.left() + col_x[3]);
+                    let resp = match (over_size, e.is_dir, e.size) {
+                        (true, true, _) => resp.on_hover_text("Select Disk usage to measure folder contents"),
+                        (true, false, Some(n)) => resp.on_hover_text(format!("{} bytes", sftp::thousands(n))),
+                        _ => resp,
+                    };
                     let selected = self.selected == Some(i);
                     if selected {
                         ui.painter().rect_filled(r, 3.0, theme::select());
@@ -347,6 +496,18 @@ impl SftpWin {
                     }
                 }
             });
+            // pages of 20: earlier pages stay loaded, the next one is read when asked for
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(self.can_go_next(), egui::Button::new("Next \u{203A}")).clicked() {
+                        self.turn_page(1);
+                    }
+                    ui.label(if self.busy { "Loading…".to_string() } else { self.pages.label() });
+                    if ui.add_enabled(!self.busy && self.pages.index > 0, egui::Button::new("\u{2039} Previous")).clicked() {
+                        self.turn_page(-1);
+                    }
+                });
+            });
             ui.label(RichText::new(&self.status).color(theme::mute()).size(12.5));
             if let Some(i) = open_idx {
                 if let Some(e) = self.entries.get(i).cloned() {
@@ -366,7 +527,63 @@ impl SftpWin {
             self.upload_paths(dropped);
         }
         self.dialogs(ctx);
+        self.results_window(ctx);
+        if self.open && !open {
+            self.cancel_jobs(); // closing the browser stops its background jobs
+        }
         self.open = open;
+    }
+
+    fn results_window(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.results.as_mut() else { return };
+        let mut open = true;
+        let mut close = false;
+        let mut go_to: Option<String> = None;
+        let title = if r.usage { "Linux disk usage" } else { "Search location" };
+        egui::Window::new(title).open(&mut open).default_size([650.0, 400.0]).show(ctx, |ui| {
+            ui.label(&r.status);
+            ui.add_space(4.0);
+            ui.label(RichText::new(if r.usage { "Allocated size and path" } else { "Matching path (double-click to open location)" }).color(theme::dim()).size(12.5));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 36.0).show(ui, |ui| {
+                if r.usage {
+                    for l in &r.lines {
+                        ui.label(RichText::new(l).monospace());
+                    }
+                }
+                for row in &r.found {
+                    let shown = format!("{}  {}", if row.entry.is_dir { "\u{1F4C1}" } else { "\u{1F4C4}" }, row.path);
+                    if ui.selectable_label(false, shown).double_clicked() {
+                        // a folder opens itself, a file opens the folder that holds it
+                        go_to = Some(if row.entry.is_dir { row.path.clone() } else { sftp::parent_remote(&row.path) });
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if !r.usage && ui.add_enabled(!r.done && !r.waiting && r.task.is_some(), egui::Button::new("Next 20 matches")).clicked() {
+                    if let Some(t) = &r.task {
+                        r.waiting = true;
+                        r.status = "Searching…".into();
+                        t.more();
+                    }
+                }
+                if ui.add_enabled(!r.done && r.task.is_some(), egui::Button::new("Stop")).clicked() {
+                    r.task = None;
+                    r.waiting = false;
+                    r.status = "Stopped. Results already found are kept.".into();
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        let open = open && !close;
+        if let Some(p) = go_to {
+            self.results = None;
+            self.path = p;
+            self.refresh();
+        } else if !open {
+            self.results = None; // dropping the task stops the search
+        }
     }
 
     fn upload_paths(&mut self, paths: Vec<PathBuf>) {
@@ -994,5 +1211,73 @@ impl super::app::App {
         let _ = Dlg::None;
         let _: Option<RemoteInfo> = None;
         let _: Option<PathBuf> = None;
+    }
+}
+
+#[cfg(test)]
+mod sftp_window_tests {
+    use super::*;
+    use crate::e2e_tests::{free_port, start_server};
+
+    fn pump(w: &mut SftpWin, until: impl Fn(&SftpWin) -> bool) {
+        let t = std::time::Instant::now();
+        while !until(w) {
+            assert!(t.elapsed().as_secs() < 10, "timed out; status: {}", w.status);
+            w.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn browser_pages_searches_and_measures() {
+        let Some(srv) = start_server(free_port(), "sftpwin") else { return };
+        std::fs::create_dir_all(srv.root.join("data/sub")).unwrap();
+        for i in 0..25 {
+            std::fs::write(srv.root.join(format!("data/f{i:02}.bin")), vec![0u8; 2048]).unwrap();
+        }
+        std::fs::write(srv.root.join("data/sub/needle.txt"), b"x").unwrap();
+        let (etx, _erx) = unbounded();
+        let mut w = SftpWin::new(etx);
+        let spec = HopSpec { host: "127.0.0.1".into(), port: srv.port, username: "tester".into(), password: "secret".into(), identity: String::new(), passphrase: String::new() };
+        w.start(Session::new(1, "t", true), spec);
+        pump(&mut w, |w| w.client.is_some() && !w.busy);
+        w.path = "/data".into();
+        w.refresh();
+        assert_eq!(w.status, "Loading first 20…");
+        pump(&mut w, |w| !w.busy);
+        // first page: 20 of the 26 entries; only then may Next fetch more
+        assert_eq!(w.entries.len(), 20);
+        assert_eq!(w.pages.label(), "Page 1");
+        assert!(w.can_go_next());
+        w.turn_page(1);
+        pump(&mut w, |w| !w.busy);
+        assert_eq!(w.entries.len(), 6);
+        assert_eq!(w.pages.label(), "Page 2 of 2");
+        assert!(!w.can_go_next());
+        w.turn_page(-1);
+        assert_eq!(w.entries.len(), 20);
+        // files show a readable size, folders sort with unknown sizes
+        let f = w.entries.iter().find(|e| !e.is_dir).unwrap();
+        assert_eq!(sftp_paging::human_size(f.size.unwrap()), "2.0 KiB");
+        // search below the folder, then jump to where the match is
+        w.start_results("/data".into(), Some("NEEDLE".into()));
+        pump(&mut w, |w| w.results.as_ref().is_some_and(|r| r.done));
+        let r = w.results.as_ref().unwrap();
+        assert_eq!(r.found.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/data/sub/needle.txt"]);
+        assert!(r.status.starts_with("1 matches"), "{}", r.status);
+        // the folder listing was not disturbed by the search
+        assert_eq!(w.pages.label(), "Page 1 of 2");
+        // disk usage of one item
+        w.start_results("/data/sub".into(), None);
+        pump(&mut w, |w| w.results.as_ref().is_some_and(|r| r.done));
+        let r = w.results.as_ref().unwrap();
+        assert!(r.lines.len() == 1 && r.lines[0].ends_with("/data/sub"), "{:?} {}", r.lines, r.status);
+        // changing folder cancels everything that belonged to the old one
+        w.path = "/data/sub".into();
+        w.refresh();
+        assert!(w.results.is_none());
+        pump(&mut w, |w| !w.busy);
+        assert_eq!(w.entries.len(), 1);
+        assert_eq!(w.pages.label(), "Page 1 of 1");
     }
 }

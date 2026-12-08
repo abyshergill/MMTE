@@ -20,6 +20,7 @@ mod scrolling;
 mod script;
 mod session;
 mod sftp;
+mod sftp_paging;
 mod suite;
 mod ui;
 

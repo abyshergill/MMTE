@@ -585,3 +585,70 @@ fn legacy_dsa_user_key_logs_in() {
     assert!(err.contains("wrong passphrase"), "{err}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn sftp_pages_search_and_disk_usage() {
+    use crate::sftp_paging::{self, Delivery, DirectoryPages, Job};
+    let Some(srv) = start_server(free_port(), "paging") else { return };
+    // 43 files in /many, a nested match under /tree, and an unreadable folder the search skips
+    std::fs::create_dir_all(srv.root.join("many")).unwrap();
+    for i in 0..43 {
+        std::fs::write(srv.root.join(format!("many/f{i:02}.txt")), vec![b'x'; 10]).unwrap();
+    }
+    std::fs::create_dir_all(srv.root.join("tree/a/b")).unwrap();
+    std::fs::write(srv.root.join("tree/a/b/Report.LOG"), b"x").unwrap();
+    std::fs::write(srv.root.join("tree/notes.txt"), b"x").unwrap();
+    let c = SftpClient::open(hop(srv.port)).unwrap();
+    let sess = c.session();
+    let (tx, rx) = crossbeam_channel::unbounded::<Delivery>();
+    let recv = |rx: &crossbeam_channel::Receiver<Delivery>| rx.recv_timeout(std::time::Duration::from_secs(10)).expect("delivery");
+
+    // listing: 20 now, the next 20 only when asked
+    let t2 = tx.clone();
+    let task = sftp_paging::start(sess.clone(), "/many".into(), Job::List, move |d| { let _ = t2.send(d); });
+    let mut pages = DirectoryPages::default();
+    let d = recv(&rx);
+    assert_eq!((d.rows.len(), d.done), (20, false));
+    pages.received(d.rows, d.done);
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "no page is read before it is asked for");
+    task.more();
+    let d = recv(&rx);
+    pages.received(d.rows, d.done);
+    task.more();
+    let d = recv(&rx);
+    assert!(d.done && d.note.is_none(), "{:?}", d.note);
+    pages.received(d.rows, d.done);
+    assert_eq!(pages.label(), "Page 3 of 3");
+    let mut names: Vec<String> = pages.loaded.iter().flatten().map(|r| r.entry.name.clone()).collect();
+    names.sort();
+    assert_eq!(names.len(), 43);
+    assert_eq!(names[0], "f00.txt");
+    assert!(pages.loaded[0].iter().all(|r| r.entry.size == Some(10) && !r.entry.is_dir));
+
+    // search: case-insensitive, below the folder
+    let t2 = tx.clone();
+    let _search = sftp_paging::start(sess.clone(), "/tree".into(), Job::Search("report".into()), move |d| { let _ = t2.send(d); });
+    let mut found = vec![];
+    loop {
+        let d = recv(&rx);
+        found.extend(d.rows.into_iter().map(|r| r.path));
+        if d.done {
+            break;
+        }
+    }
+    assert_eq!(found, ["/tree/a/b/Report.LOG"]);
+
+    // disk usage runs `du -sh` on the server for that item only
+    let t2 = tx.clone();
+    let _du = sftp_paging::start(sess.clone(), "/tree".into(), Job::Usage, move |d| { let _ = t2.send(d); });
+    let d = recv(&rx);
+    let note = d.note.unwrap();
+    assert!(d.done && note.ends_with("/tree") && !note.starts_with("Error"), "{note}");
+
+    // a folder that does not exist is reported
+    let t2 = tx.clone();
+    let _bad = sftp_paging::start(sess, "/nope".into(), Job::List, move |d| { let _ = t2.send(d); });
+    assert!(recv(&rx).note.unwrap().starts_with("Error: "));
+    // the browser's own SFTP channel still works while jobs ran on theirs
+    assert!(c.list("/many").unwrap().len() == 43);
+}

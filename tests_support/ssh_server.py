@@ -186,6 +186,28 @@ class Server(ServerInterface):
         threading.Thread(target=shell, args=(channel,), daemon=True).start()
         return True
 
+    def check_channel_exec_request(self, channel, command):
+        """Only `du -sh -- PATH` (the SFTP browser's Disk usage), run on the SFTP root."""
+        import shlex
+        import subprocess
+        try:
+            argv = shlex.split(command.decode())
+        except ValueError:
+            return False
+        if argv[:3] != ["du", "-sh", "--"] or len(argv) != 4:
+            return False
+
+        def run():
+            real = os.path.join(ROOT, argv[3].lstrip("/"))
+            p = subprocess.run(["du", "-sh", "--", real], capture_output=True, text=True)
+            out = (p.stdout + p.stderr).replace(ROOT.rstrip("/"), "")
+            channel.sendall(out.encode())
+            channel.send_exit_status(p.returncode)
+            channel.close()
+
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
     def check_channel_direct_tcpip_request(self, chanid, origin, destination):
         self.dests[chanid] = destination
         return OPEN_SUCCEEDED

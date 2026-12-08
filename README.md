@@ -71,9 +71,13 @@ connected on Windows / Linux, Ctrl+letters go to the remote program instead).
 - **Scrolling**: the mouse wheel and touchpad scroll the history smoothly (one notch = 3 lines, partial
   touchpad movement adds up). The 14 px bar beside the terminal shows where you are in the history: drag
   it, or click the track to move a page; the bottom is live output.
-- **SFTP browser**: a sortable table with Name, Permissions, Size (bytes) and Modified (local time). Filter by
-  name, size (under 1 KiB … 100 MiB or more) and date (last 24 hours / 7 days / 30 days). The status line
-  shows how many items match.
+- **SFTP browser**: a sortable table with Name, Permissions, File size and Modified (local time). Big
+  folders load 20 entries at a time (**‹ Previous** / **Next ›**; the next page is read from the server only
+  when you ask). Filter the page by name, size (under 1 KiB … 100 MiB or more; folders are hidden by a size
+  filter) and date. **Search location** finds files and folders by partial name anywhere below the current
+  folder (links are not followed; **Next 20 matches**, **Stop**; double-click a match to open its folder).
+  **Disk usage…** runs `du -sh` for the selected item only. Every listing, search and measurement runs on its
+  own SSH channel and stops when you change folder, switch hops or close the browser.
 - **Telnet** reports the window size to the device (NAWS), so long lines wrap and full-screen editors fit.
   `Ctrl+]` (or `Ctrl+5`) leaves a direct Telnet tab. Inside SSH the same key reaches a nested telnet client
   (type `quit` at `telnet>`). `Ctrl+[` sends Escape.

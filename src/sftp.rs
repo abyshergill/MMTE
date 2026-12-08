@@ -149,7 +149,8 @@ pub fn sort_entries(entries: &mut [Entry], column: SortColumn, ascending: bool) 
         let o = match column {
             SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             SortColumn::Permissions => describe(a)[1].to_lowercase().cmp(&describe(b)[1].to_lowercase()),
-            SortColumn::Size => a.size.cmp(&b.size),
+            // folders have no file size: they sort with the unknown sizes
+            SortColumn::Size => a.size.filter(|_| !a.is_dir).cmp(&b.size.filter(|_| !b.is_dir)),
             SortColumn::Modified => a.mtime.cmp(&b.mtime),
         };
         if ascending { o } else { o.reverse() }
@@ -290,6 +291,12 @@ impl SftpClient {
 
     fn sftp(&self) -> &ssh2::Sftp {
         &self.hops[self.active].sftp
+    }
+
+    /// The SSH session of the active hop. Background jobs (paged listing, search, disk usage) open
+    /// their own channels on it, so they can be cancelled without disturbing the browser.
+    pub fn session(&self) -> ssh2::Session {
+        self.hops[self.active]._sess.clone()
     }
 
     pub fn label(&self) -> String {
