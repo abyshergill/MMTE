@@ -56,8 +56,15 @@ def test_dark_palette_has_readable_contrast():
 
 
 def test_apply_system_theme_sets_fusion_style(qapp):
-    apply_system_theme(qapp)
-    assert qapp.style().objectName().lower() == "fusion"
+    # an app-wide style sheet (set by any main window made earlier) wraps the style in an
+    # unnamed proxy, so look at the style itself without one
+    sheet = qapp.styleSheet()
+    qapp.setStyleSheet("")
+    try:
+        apply_system_theme(qapp)
+        assert qapp.style().objectName().lower() == "fusion"
+    finally:
+        qapp.setStyleSheet(sheet)
 
 
 def test_apply_system_theme_returns_bool(qapp):

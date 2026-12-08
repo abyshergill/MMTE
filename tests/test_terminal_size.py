@@ -233,6 +233,7 @@ def test_ssh_pty_uses_the_shown_size_and_follows_resizes():
 
     threading.Thread(target=serve, daemon=True).start()
     conn = SSHConnection("127.0.0.1", "u", "p", port=port, look_for_keys=False, allow_agent=False)
+    conn.confirm_host = lambda *_: True  # trust this throwaway test server's key
     conn.initial_size = (117, 41)
     try:
         conn.start(queue.Queue())

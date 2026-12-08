@@ -244,13 +244,14 @@ def test_tab_sends_literal_tab_when_connected(app_window):
     assert s.connection.sent == ["\t"]
 
 
-def test_backspace_blocked_before_prompt_column(app_window):
+def test_backspace_goes_to_the_remote_side(app_window):
     s = app_window.sessions[0]
     s.connection = FakeConnection()
     s.prompt_row = s.screen.cursor.y
     s.prompt_col = s.screen.cursor.x
     app_window.handle_terminal_key(s, _key_event(Qt.Key.Key_Backspace))
-    assert s.connection.sent == []  # blocked: cursor is at/before prompt column
+    # the remote line discipline decides what Backspace erases (wrapped lines, editors, prompts)
+    assert s.connection.sent == ["\x7f"]
 
 
 def test_shift_pageup_scrolls_instead_of_sending(app_window):

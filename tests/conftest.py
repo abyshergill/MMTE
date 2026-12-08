@@ -6,6 +6,20 @@ from pathlib import Path
 # Must be set before any PyQt6 widget/application is created.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# Keep tests away from the user's real settings, profiles, trusted host keys and MCP socket:
+# core.config builds its paths from the home folder at import time, so redirect it first.
+# A short /tmp folder keeps Unix socket paths under the macOS length limit.
+import tempfile
+
+_TEST_HOME = tempfile.mkdtemp(prefix="mmte", dir="/tmp" if os.name != "nt" else None)
+os.environ["HOME"] = os.environ["USERPROFILE"] = _TEST_HOME
+os.environ["TMPDIR"] = os.environ["TEMP"] = os.environ["TMP"] = _TEST_HOME
+tempfile.tempdir = None
+import atexit
+import shutil
+
+atexit.register(shutil.rmtree, _TEST_HOME, True)
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

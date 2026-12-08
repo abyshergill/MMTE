@@ -357,6 +357,7 @@ def test_closing_a_recording_tab_keeps_the_recording(app_window):
 # --- vi / vim / nano -> built-in editor ----------------------------------------------------------
 
 def test_vim_command_is_intercepted_on_ssh(app_window, monkeypatch):
+    app_window.toggle_editor_interception(True)  # off by default
     s = app_window.sessions[0]
     s.connection = FakeSSH()
     opened = []
@@ -397,6 +398,7 @@ def test_resolve_remote_path():
 
 
 def test_vim_opens_remote_file_and_saves_back(app_window, qapp):
+    app_window.toggle_editor_interception(True)  # off by default
     s = app_window.sessions[0]
     sftp = FakeSFTP({"/home/aby/project/notes.txt": b"one\r\ntwo\r\n"})
     s.connection = FakeSSH(session=s, sftp=sftp)
@@ -418,6 +420,7 @@ def test_vim_opens_remote_file_and_saves_back(app_window, qapp):
 
 
 def test_vim_on_missing_file_opens_new_document(app_window, qapp):
+    app_window.toggle_editor_interception(True)  # off by default
     s = app_window.sessions[0]
     sftp = FakeSFTP({})
     s.connection = FakeSSH(session=s, sftp=sftp)
