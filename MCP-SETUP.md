@@ -26,34 +26,17 @@ call to the running app. There is nothing else to install.
 ## Share a terminal
 
 1. Connect the terminal you want to share and select its tab.
-2. Choose **AI → MCP Sharing → Share current terminal: read requests**, or **read + command requests**.
-   The header shows `MCP: ON (read only)` or `MCP: ON (read + commands)`. On another tab it shows
+2. Choose **AI → MCP Sharing → Share current terminal: read requests**, or **read + diagnostic requests**.
+   The header shows `MCP: ON (read only)` or `MCP: ON (read + diagnostics)`. On another tab it shows
    `MCP: OFF here · Sharing <name> (...)`. `MCP: ON` means sharing is enabled, not that a client is connected.
 3. In the client ask: *"Use mmte_status, then request the shared terminal screen and summarize any errors."*
    MMTE asks you first. Open **Details** to see exactly what would be sent, then choose **Share excerpt** or
    **Cancel**.
-4. To run a command, share with **read + command requests** and ask, for example, *"Run `ls -al` in the
-   shared terminal and summarize the output."* The client uses `mmte_run_command`; MMTE shows the exact
-   command and the target terminal. Choose **Send command** (this one only), **Always allow commands**
-   (this one and all later ones) or **Cancel**. The client then reads the result with `mmte_read_output`.
-   A command is one line of printable text (at most 1,000 characters, no Enter, Escape or other control
-   keys), so the preview is exactly what is typed, followed by Enter. Send commands only at a prompt that
-   expects them. The built-in diagnostics (`uname -a`, `uptime`, `pwd` via `mmte_request_diagnostic`) count
-   as commands. No scripts, SFTP or password entry are exposed.
-
-### Approve each time or automatically
-
-By default MMTE asks before every screen excerpt and every command. Change this at any time in
-**AI → MCP Sharing**:
-
-- **Auto-approve screen reads**: excerpts are shared without asking.
-- **Auto-approve commands**: commands are typed without asking (only while sharing is *read + commands*;
-  read-only sharing still refuses every command).
-
-The **Always share excerpts** / **Always allow commands** buttons in the approval box turn the same options
-on. They stay on after a restart until you untick them, but sharing itself always starts off. The header
-shows them, for example `MCP: ON (read + commands · auto: commands)`, and each auto-approved request is
-noted in the status bar. `mmte_status` tells the client which approvals are automatic.
+4. With diagnostics enabled, at an **idle POSIX shell prompt**, ask *"Request the uptime diagnostic."* MMTE
+   shows the command and the target terminal; **Send command** types it followed by Enter. Then request a
+   fresh excerpt to see the result. Built-in diagnostics: `uname -a` (system_version), `uptime`, `pwd`
+   (working_directory). They do not suit every device CLI. No arbitrary commands, scripts, SFTP or password
+   entry are exposed.
 
 Tools:
 
@@ -62,7 +45,6 @@ Tools:
 | `mmte_status` | Which terminal is shared and in which mode (no approval needed). |
 | `mmte_read_output` | A reviewed, credential-masked excerpt of the shared screen (up to 6,000 characters). |
 | `mmte_request_diagnostic` | One of `system_version`, `uptime`, `working_directory`, after your approval. |
-| `mmte_run_command` | One command line (e.g. `ls -al`) typed into the shared terminal, after your approval. |
 
 ## Stop and privacy
 
@@ -72,9 +54,7 @@ Tools:
 - Switching tabs never changes which terminal is shared.
 - Only one request waits for approval at a time ("Another request is awaiting approval"). At most four
   clients are served at once, and a request that is not answered within 45 seconds is dropped. Nothing is
-  approved automatically unless you turned on auto-approval. With **Auto-approve commands** on, any local
-  program running as your user can type commands into the shared terminal while sharing is on: turn it on
-  only while you need it.
+  ever approved automatically.
 - Any program running as your user can ask while sharing is on. The prompt cannot tell which client is
   asking, so approve only requests you started. Masking of passwords and tokens is best effort: read the
   preview and follow your organisation's data-sharing rules. Data already sent cannot be taken back.
@@ -90,6 +70,6 @@ Tools:
 - Only one MMTE window per user can share at a time.
 
 Requests are single JSON lines (`{"tool":"status"}`, `{"tool":"read"}`,
-`{"tool":"diagnostic","diagnostic":"uptime"}`, `{"tool":"command","command":"ls -al"}`) and the app checks
-every request itself. Anything else is refused ("Unsupported request"), and commands are refused in read-only mode
+`{"tool":"diagnostic","diagnostic":"uptime"}`) and the app checks every request against this allowlist
+itself. Anything else is refused ("Unsupported request"), and diagnostics are refused in read-only mode
 ("Sharing is read-only").

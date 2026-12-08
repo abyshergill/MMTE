@@ -83,8 +83,6 @@ impl App {
             icon,
             shot: std::env::var("MMTE_SCREENSHOT").ok().map(|p| (PathBuf::from(p), 0)),
         };
-        // the approval choice is kept; sharing itself always starts off
-        app.mcp.auto = crate::mcp::Auto { reads: app.settings.get_bool("mcp_auto_read", false), commands: app.settings.get_bool("mcp_auto_commands", false) };
         app.reload_plugins();
         app.dev_hooks();
         app
@@ -1155,7 +1153,6 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_requests();
         self.mcp.tick(&ctx, &self.hub);
-        self.save_mcp_approvals();
         if let Some((title, text)) = self.mcp.notice.take() {
             self.dialogs.message(&title, &text);
         }
@@ -1281,15 +1278,6 @@ impl eframe::App for App {
 
 impl App {
     /// Save one appearance setting and apply it at once.
-    /// Persist "Auto-approve screen reads / commands" when they change.
-    fn save_mcp_approvals(&mut self) {
-        if std::mem::take(&mut self.mcp.auto_changed) {
-            let auto = self.mcp.auto;
-            self.settings.set("mcp_auto_read", json!(auto.reads));
-            self.settings.set("mcp_auto_commands", json!(auto.commands));
-        }
-    }
-
     pub fn preference(&mut self, key: &str, value: serde_json::Value) {
         self.settings.set(key, value);
         if let Some(ctx) = crate::session::repaint_context() {
@@ -1461,9 +1449,6 @@ mod tests {
         (port, got)
     }
 
-    /// The app-level MCP tests share this process's test endpoint: one at a time.
-    static MCP_ENDPOINT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     fn mcp_tick(app: &mut App, ctx: &egui::Context) {
         let (mcp, hub) = (&mut app.mcp, &app.hub);
         ctx.run_pass(egui::RawInput::default(), |ctx| mcp.tick(ctx, hub)).drop_without_applying_deltas();
@@ -1483,76 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_commands_once_always_and_back_to_asking() {
-        let _endpoint = MCP_ENDPOINT.lock();
-        let (mut app, ctx) = test_app();
-        let (port, got) = device();
-        let s = connect(&mut app, port);
-        app.mcp.start(&app.hub, true);
-        let sent = |got: &std::sync::Arc<parking_lot::Mutex<Vec<u8>>>, want: &str| {
-            let t = std::time::Instant::now();
-            while !String::from_utf8_lossy(&got.lock()).contains(want) && t.elapsed().as_secs() < 5 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            String::from_utf8_lossy(&got.lock()).to_string()
-        };
-        // 1. each command is shown first; "Send command" sends just this one
-        let r = mcp_request(serde_json::json!({"tool": "command", "command": "ls -al"}));
-        wait_pending(&mut app, &ctx);
-        assert!(!String::from_utf8_lossy(&got.lock()).contains("ls -al"), "nothing is typed before approval");
-        app.mcp.decide(&app.hub, true);
-        assert!(r.join().unwrap().unwrap().starts_with("Command sent"));
-        assert!(sent(&got, "ls -al\r").contains("ls -al\r"));
-        assert!(!app.mcp.auto.commands);
-        // 2. "Always allow commands" approves it and every later one, and is saved
-        let r = mcp_request(serde_json::json!({"tool": "command", "command": "df -h"}));
-        wait_pending(&mut app, &ctx);
-        app.mcp.approve_always(&app.hub);
-        app.save_mcp_approvals();
-        assert!(r.join().unwrap().unwrap().starts_with("Command sent"));
-        assert!(app.mcp.auto.commands && app.settings.get_bool("mcp_auto_commands", false));
-        assert!(app.mcp.header(Some(s.id)).contains("auto: commands"));
-        let r = mcp_request(serde_json::json!({"tool": "command", "command": "whoami"}));
-        let t = std::time::Instant::now();
-        while !r.is_finished() && t.elapsed().as_secs() < 5 {
-            mcp_tick(&mut app, &ctx);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(!app.mcp.pending(), "no question while commands are auto-approved");
-        assert!(r.join().unwrap().unwrap().starts_with("Command sent"));
-        assert!(sent(&got, "whoami\r").contains("df -h\rwhoami\r"));
-        assert!(mcp_request(serde_json::json!({"tool": "status"})).join().unwrap().unwrap().contains("commands: automatic"));
-        // 3. switching it off brings the question back; Cancel types nothing
-        app.mcp.set_auto(crate::mcp::Auto { reads: false, commands: false });
-        app.save_mcp_approvals();
-        assert!(!app.settings.get_bool("mcp_auto_commands", true));
-        let r = mcp_request(serde_json::json!({"tool": "command", "command": "reboot"}));
-        wait_pending(&mut app, &ctx);
-        app.mcp.decide(&app.hub, false);
-        assert_eq!(r.join().unwrap().unwrap_err(), "Request denied or sharing stopped");
-        // 4. multi-line text is refused before anyone is asked
-        let r = mcp_request(serde_json::json!({"tool": "command", "command": "ls\nrm -rf /"}));
-        assert!(r.join().unwrap().unwrap_err().contains("control characters"));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!String::from_utf8_lossy(&got.lock()).contains("reboot") && !String::from_utf8_lossy(&got.lock()).contains("rm -rf"));
-        // 5. read-only sharing refuses commands even when they are auto-approved
-        app.mcp.set_auto(crate::mcp::Auto { reads: true, commands: true });
-        app.mcp.start(&app.hub, false);
-        assert_eq!(mcp_request(serde_json::json!({"tool": "command", "command": "id"})).join().unwrap().unwrap_err(), "Sharing is read-only");
-        // auto-approved reads need no question either
-        let r = mcp_request(serde_json::json!({"tool": "read"}));
-        let t = std::time::Instant::now();
-        while !r.is_finished() && t.elapsed().as_secs() < 5 {
-            mcp_tick(&mut app, &ctx);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(r.join().unwrap().unwrap().contains("root@dev:~#"));
-        app.mcp.stop();
-    }
-
-    #[test]
     fn mcp_sharing_needs_approval_and_follows_the_connection() {
-        let _endpoint = MCP_ENDPOINT.lock();
         let (mut app, ctx) = test_app();
         // nothing connected: nothing to share
         app.mcp.start(&app.hub, true);
@@ -1563,10 +1479,10 @@ mod tests {
         s.send("echo password=hunter2\r");
         assert!(s.wait_for("hunter2", 5.0, true).unwrap());
         app.mcp.start(&app.hub, true);
-        assert_eq!(app.mcp.header(Some(s.id)), "MCP: ON (read + commands)");
+        assert_eq!(app.mcp.header(Some(s.id)), "MCP: ON (read + diagnostics)");
         assert!(app.mcp.header(Some(s.id + 99)).starts_with("MCP: OFF here \u{00B7} Sharing "));
         // status needs no approval
-        assert!(mcp_request(serde_json::json!({"tool": "status"})).join().unwrap().unwrap().contains("Mode: read + commands. Approval: screen reads: operator approves each; commands: operator approves each."));
+        assert!(mcp_request(serde_json::json!({"tool": "status"})).join().unwrap().unwrap().ends_with("Mode: read + approved diagnostics"));
         // a screen excerpt waits for the operator; secrets are masked
         let read = mcp_request(serde_json::json!({"tool": "read"}));
         wait_pending(&mut app, &ctx);

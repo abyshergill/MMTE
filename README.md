@@ -87,9 +87,8 @@ connected on Windows / Linux, Ctrl+letters go to the remote program instead).
 **AI → MCP Sharing** shares the current terminal with an AI client on this computer (Claude Code, Claude
 Desktop, Cursor, VS Code ...). The app binary is also the MCP server: register `mmte --mcp` once (**AI → MCP
 Sharing → Set up an AI client…** shows the exact command and JSON for this machine). Tools: `mmte_status`,
-`mmte_read_output` (a credential-masked excerpt you review and approve), `mmte_run_command` (one command
-line such as `ls -al`) and `mmte_request_diagnostic` (`uname -a`, `uptime` or `pwd`). You approve each
-request, or choose **Always allow** / **Auto-approve** in the MCP Sharing menu and switch it off again any time. Details in [MCP-SETUP.md](MCP-SETUP.md).
+`mmte_read_output` (a credential-masked excerpt you review and approve) and `mmte_request_diagnostic`
+(`uname -a`, `uptime` or `pwd`, sent only after you approve). Details in [MCP-SETUP.md](MCP-SETUP.md).
 
 ## Macro recording: Python or Tera Term
 
@@ -116,8 +115,8 @@ servers, with a keyword (BM25) fallback when none is reachable.
   copy; Cancel is the safe answer). Without anyone to ask, the connection is refused. A host whose key
   **changed** is always blocked, with no prompt: verify the replacement with your administrator and remove
   the old line from `~/.modern_multi_terminal_emulator/known_hosts`.
-- **MCP sharing is off until you turn it on**, covers one terminal, and every screen excerpt or command needs
-  your approval in the app unless you turn on auto-approval (off by default, changeable any time). See [MCP-SETUP.md](MCP-SETUP.md).
+- **MCP sharing is off until you turn it on**, covers one terminal, and every screen excerpt or diagnostic
+  command needs your approval in the app. See [MCP-SETUP.md](MCP-SETUP.md).
 - **Passwords are never written to disk.** Profiles store host, user and port only. The SSH password and
   key passphrase are kept in memory only while the terminal is connected, password prompts in scripts and macros are masked,
   and recorded macros never contain a typed password.
