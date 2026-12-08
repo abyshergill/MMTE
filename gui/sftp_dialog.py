@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QFileDialog, QMessageBox, QInputDialog
 )
 
+from core.sftp_paging import Task, human_size, DirectoryPages
 from core.sftp_listing import describe, matches
 from core.sftp_hops import (
     get_hops, add_jump_hop, get_active_sftp, remove_last_hop,
@@ -131,6 +132,11 @@ class SFTPBrowserDialog(QDialog):
         self.selected_entry = None
         self._nav_token = 0
         self._listing_ready = False
+        self._task = self._aux = None
+        self._pages = DirectoryPages()
+        self._page_error = False
+        self._closed = False
+        self._busy = False
 
         self._build_ui()
         self._init_hops_and_list()
@@ -219,8 +225,14 @@ class SFTPBrowserDialog(QDialog):
         filters.addWidget(self.size_filter)
         filters.addWidget(self.date_filter)
         root.addLayout(filters)
+        tools = QHBoxLayout()
+        self.search_text = QLineEdit(); self.search_text.setPlaceholderText('Find file or folder under current path…'); tools.addWidget(self.search_text, 1)
+        search = QPushButton('Search location'); search.clicked.connect(self._search); tools.addWidget(search)
+        self.search_text.returnPressed.connect(self._search)
+        usage = QPushButton('Disk usage…'); usage.setToolTip('Run Linux du -sh for the selected item only'); usage.clicked.connect(self._usage); tools.addWidget(usage)
+        root.addLayout(tools)
         self.list_widget = DropListWidget()
-        self.list_widget.setHeaderLabels(["Name", "Permissions", "Size (bytes)", "Modified (local time)"])
+        self.list_widget.setHeaderLabels(["Name", "Permissions", "File size", "Modified (local time)"])
         self.list_widget.setRootIsDecorated(False)
         header = self.list_widget.header()
         header.setStretchLastSection(False)
@@ -233,6 +245,13 @@ class SFTPBrowserDialog(QDialog):
         self.list_widget.setSortingEnabled(True)
         self.list_widget.sortItems(0, Qt.SortOrder.AscendingOrder)
         root.addWidget(self.list_widget, 1)
+        pager = QHBoxLayout(); pager.addStretch(1)
+        self.prev_page = QPushButton('‹ Previous'); self.next_page = QPushButton('Next ›')
+        self.page_label = QLabel('Page 1')
+        self.prev_page.clicked.connect(lambda: self._turn_page(-1))
+        self.next_page.clicked.connect(lambda: self._turn_page(1))
+        for control in (self.prev_page, self.page_label, self.next_page): pager.addWidget(control)
+        root.addLayout(pager); self._update_pager()
         self.name_filter.textChanged.connect(self._apply_filters)
         self.size_filter.currentIndexChanged.connect(self._apply_filters)
         self.date_filter.currentIndexChanged.connect(self._apply_filters)
@@ -278,6 +297,7 @@ class SFTPBrowserDialog(QDialog):
     def _on_hop_selected(self, label):
         if not label:
             return
+        self._cancel_jobs(); self.list_widget.clear()
         hops = self.session.sftp_hops
         for idx, h in enumerate(hops):
             if h["label"] == label:
@@ -345,59 +365,127 @@ class SFTPBrowserDialog(QDialog):
         self._refresh()
 
     def _refresh(self):
-        self._nav_token += 1
-        token = self._nav_token
-        target_path = self.current_path
-        self._listing_ready = False
-        self.list_widget.clear()
-        self._set_status("Loading...")
+        if self._closed: return
+        self._cancel_jobs()
+        self.list_widget.clear(); self.selected_entry = None; self._listing_ready = False
+        self.path_entry.setText(self.current_path); self._set_status('Loading first 20…')
+        try: transport = self._transport()
+        except Exception as exc:
+            self._set_status(str(exc)); return
+        task = self._task = Task(); self._busy = True; self._update_pager()
+        def receive(rows, done, note):
+            if self._task is not task: return
+            self._busy = False
+            self._page_error = bool(note)
+            if not note:
+                self._pages.received(rows, done)
+                self._listing_ready = True
+                self._show_page()
+            else:
+                self._set_status(note)
+            self._update_pager()
+        self._launch(task, transport, self.current_path, None, False, receive)
 
-        def worker():
-            try:
-                sftp = get_active_sftp(self.session)
-                raw_entries = sftp.listdir_attr(target_path)
-                resolved = []
-                for entry in raw_entries:
-                    is_dir = stat.S_ISDIR(entry.st_mode or 0)
-                    is_link = stat.S_ISLNK(entry.st_mode or 0)
-                    if is_link:
-                        full_path = posixpath.join(target_path.rstrip("/") or "/", entry.filename)
-                        try:
-                            target_stat = sftp.stat(full_path)
-                            is_dir = stat.S_ISDIR(target_stat.st_mode)
-                        except Exception:
-                            is_dir = False
-                    resolved.append((entry, is_dir))
-                resolved.sort(key=lambda pair: (not pair[1], pair[0].filename.lower()))
-                self.app.after(0, lambda: self._apply_refresh_result(token, target_path, resolved, None))
-            except Exception as exc:
-                error_text = str(exc)
-                self.app.after(0, lambda: self._apply_refresh_result(token, target_path, [], error_text))
-        threading.Thread(target=worker, daemon=True).start()
+    def _transport(self):
+        hops = self.session.sftp_hops
+        if not hops: raise ValueError('SFTP not ready')
+        client = hops[self.session.active_hop_index]['client'] or self.session.connection.client
+        return client.get_transport()
 
-    def _apply_refresh_result(self, token, path, resolved, error):
-        if token != self._nav_token:
-            return
-        self.current_path = path
-        self._populate(resolved, error=error)
+    def _launch(self, task, transport, path, query, usage, callback):
+        def deliver(rows, done, note):
+            self.app.after(0, lambda: callback(rows, done, note))
+        threading.Thread(target=task.run, args=(transport, path, query, usage, deliver), daemon=True).start()
 
-    def _populate(self, resolved_entries, error=None):
-        self.path_entry.setText(self.current_path)
-        self.list_widget.clear()
-        self.selected_entry = None
+    def _cancel_jobs(self):
+        for task in (self._task, self._aux):
+            if task: task.cancel()
+        self._task = self._aux = None; self._busy = False
+        self._pages = DirectoryPages(); self._page_error = False; self._update_pager()
+        if getattr(self, '_result_dialog', None): self._result_dialog.reject()
 
-        self._listing_ready = not error
-        if error:
-            self._set_status(f"Failed to open this folder: {error}")
-            return
+    def done(self, code):
+        self._closed = True; self._cancel_jobs(); super().done(code)
+
+    def _update_pager(self):
+        p = self._pages
+        self.page_label.setText(p.label if not self._busy else 'Loading…')
+        self.prev_page.setEnabled(not self._busy and p.index > 0)
+        self.next_page.setEnabled(not self._busy and bool(p.loaded) and
+            (p.index + 1 < len(p.loaded) or not (p.complete or self._page_error)))
+
+    def _show_page(self):
+        self.list_widget.clear(); self.selected_entry = None
+        self._append_rows(self._pages.rows); self.list_widget.scrollToTop()
+
+    def _turn_page(self, delta):
+        if self._busy: return
+        p = self._pages
+        if p.visit(p.index + delta):
+            self._show_page(); self._update_pager()
+        elif delta > 0 and self._task and not (p.complete or self._page_error):
+            self._busy = True; self._update_pager(); self._task.more.set()
+
+    def _search(self):
+        query = self.search_text.text().strip()
+        if not query:
+            self.search_text.setFocus(); self._set_status('Enter a partial file or folder name to search.'); return
+        self._results(self.current_path, query, False)
+
+    def _usage(self):
+        if not self.selected_entry:
+            self._set_status('Select a file or directory to measure.'); return
+        self._results(posixpath.join(self.current_path, self.selected_entry['name']), None, True)
+
+    def _results(self, path, query, usage):
+        try: transport = self._transport()
+        except Exception as exc:
+            self._set_status(str(exc)); return
+        dlg = QDialog(self); dlg.resize(650, 400); dlg.setWindowTitle('Linux disk usage' if usage else 'Search location')
+        layout = QVBoxLayout(dlg); status = QLabel('Measuring '+path if usage else 'Searching under '+path); status.setTextFormat(Qt.TextFormat.PlainText); layout.addWidget(status)
+        tree = QTreeWidget(); tree.setHeaderLabels(['Allocated size and path' if usage else 'Matching path (double-click to open location)']); layout.addWidget(tree)
+        row = QHBoxLayout(); layout.addLayout(row); more = QPushButton('Next 20 matches'); stop = QPushButton('Stop'); close = QPushButton('Close')
+        for btn in (more,stop,close): btn.setAutoDefault(False); row.addWidget(btn)
+        more.setVisible(not usage); more.setEnabled(False); close.clicked.connect(dlg.reject)
+        task = self._aux = Task(); self._result_dialog = dlg
+        def cancel():
+            if self._aux is task:
+                self._aux = None; task.cancel()
+            stop.setEnabled(False); more.setEnabled(False)
+        def halt():
+            cancel(); status.setText('Stopped. Results already found are kept.')
+        stop.clicked.connect(halt)
+        def request():
+            more.setEnabled(False); task.more.set(); status.setText('Searching…')
+        more.clicked.connect(request)
+        def open_found(item, col):
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if data:
+                dlg.accept(); self._navigate_to(data)
+        tree.itemDoubleClicked.connect(open_found)
+        def receive(rows, done, note):
+            if self._aux is not task: return
+            for e, folder, full in rows:
+                item = QTreeWidgetItem([full]); item.setData(0, Qt.ItemDataRole.UserRole, full if folder else posixpath.dirname(full)); tree.addTopLevelItem(item)
+            if usage and note and not note.startswith('Error:'): tree.addTopLevelItem(QTreeWidgetItem([note]))
+            status.setText(note if note else f'{tree.topLevelItemCount()} matches · '+('search complete' if done else 'more available to check'))
+            stop.setEnabled(not done); more.setEnabled(not done and note is None)
+        self._launch(task, transport, path, query, usage, receive)
+        dlg.exec(); cancel(); self._result_dialog = None; dlg.deleteLater()
+
+    def _append_rows(self, rows):
         self.list_widget.setSortingEnabled(False)
-        for entry, is_dir in resolved_entries:
+        for entry, is_dir, _ in rows:
             item = FileItem(describe(entry))
+            if is_dir:
+                item.setText(2, '—'); item.setToolTip(2, 'Select Disk usage to measure folder contents')
+            elif entry.st_size is not None:
+                item.setText(2, human_size(entry.st_size)); item.setToolTip(2, f'{entry.st_size:,} bytes')
             icon = QStyle.StandardPixmap.SP_DirIcon if is_dir else QStyle.StandardPixmap.SP_FileIcon
             item.setIcon(0, self.style().standardIcon(icon))
             item.setData(0, Qt.ItemDataRole.UserRole, {"name": entry.filename, "is_dir": is_dir})
             item.remote_entry = entry
-            item.setData(2, Qt.ItemDataRole.UserRole, entry.st_size)
+            item.setData(2, Qt.ItemDataRole.UserRole, None if is_dir else entry.st_size)
             item.setData(3, Qt.ItemDataRole.UserRole, entry.st_mtime)
             self.list_widget.addTopLevelItem(item)
         self.list_widget.setSortingEnabled(True)
@@ -412,13 +500,13 @@ class SFTPBrowserDialog(QDialog):
         now = time.time()
         for i in range(total):
             item = self.list_widget.topLevelItem(i)
-            show = matches(item.remote_entry, name, bounds, days, now)
+            show = matches(item.remote_entry, name, bounds, days, now) and not (any(b is not None for b in bounds) and item.data(0, Qt.ItemDataRole.UserRole)["is_dir"])
             if not show:
                 item.setSelected(False)
             item.setHidden(not show)
             visible += int(show)
         self._sync_selection()
-        self._set_status(f"{visible} of {total} items" if total else "This folder is empty")
+        self._set_status(f"{visible} of {total} entries on this page" if total else "This folder is empty")
 
     def _sync_selection(self):
         items = self.list_widget.selectedItems()

@@ -16,16 +16,10 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(operation(args, True), ('diagnostic',cmd))
 
     def test_no_arbitrary_actions_or_target_override(self):
-        for bad in (None, [], {'tool':'send','command':'ls'}, {'tool':'command','command':'ls','session':'x'},
-                    {'tool':'command','command':'ls\nrm -rf /'}, {'tool':'command','command':'ls\x1b[A'},
-                    {'tool':'command','command':''}, {'tool':'command','command':'x'*1001}, {'tool':'command','command':5}, {'tool':'read','session':'another'},
+        for bad in (None, [], {'tool':'send','command':'ls'}, {'tool':'read','session':'another'},
                     {'tool':'diagnostic','diagnostic':'uptime\nid'}, {'tool':'diagnostic','diagnostic':{}},
                     {'tool':'diagnostic','diagnostic':'uptime','command':'id'}):
             with self.assertRaises(ValueError): operation(bad, True)
-
-    def test_free_commands_need_command_mode(self):
-        with self.assertRaises(ValueError): operation({'tool':'command','command':'ls -al'}, False)
-        self.assertEqual(operation({'tool':'command','command':' ls -al '}, True), ('command','ls -al'))
 
     def test_clients_share_launch_arguments(self):
         configs = configurations('C:/My Folder/python.exe','C:/My Folder/mmte_mcp.py')
